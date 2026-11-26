@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Start a GDB server for the ESP32-C6 on the host (NOT inside the mysbx
+# sandbox — the sandbox has a private /dev and cannot see the debug probe).
+#
+# Uses probe-rs instead of pyocd: pyocd has no support for Espressif
+# targets (no CMSIS packs exist for them), and the stock OpenOCD 0.12.0
+# ships no target/esp32c6.cfg either. probe-rs 0.32 knows esp32c6
+# natively and drives the chip's built-in USB-Serial-JTAG directly —
+# no external probe, no config files.
+#
+# Usage:
+#   scripts/gdb-server.sh [-c CHIP] [-p PORT] [-r] [-- EXTRA_PROBE_RS_ARGS...]
+#   scripts/gdb-server.sh                      # esp32c6 on localhost:3333
+#   scripts/gdb-server.sh -r                   # reset-and-halt on attach
+#
+# Connect from another terminal (host side):
+#   riscv32-esp-elf-gdb build/zephyr/zephyr.elf     # or gdb-multiarch
+#   (gdb) target remote localhost:3333
+#   (gdb) monitor reset halt
+#
+# Flashing (host side, same tool):
+#   probe-rs download --chip esp32c6 build/zephyr/zephyr.elf
+#   probe-rs erase --chip esp32c6
+#
+# Serial console:  tio /dev/ttyACM0   (USB-Serial-JTAG console, 115200)
+#
+# Environment overrides: PROBE_RS_CHIP, GDB_PORT
+set -euo pipefail
+
+CHIP="${PROBE_RS_CHIP:-esp32c6}"
+PORT="${GDB_PORT:-3333}"
+RESET_HALT=0
+
+usage() {
+  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+  exit 1
+}
+while getopts ":c:p:rh" opt; do
+  case "$opt" in
+    c) CHIP="$OPTARG" ;;
+    p) PORT="$OPTARG" ;;
+    r) RESET_HALT=1 ;;
+    h) usage ;;
+    *) usage ;;
+  esac
+done
+shift $((OPTIND - 1))
+[[ "${1:-}" == "--" ]] && shift   # strip an explicit '--' separator
+
+if ! command -v probe-rs >/dev/null 2>&1; then
+  echo "error: probe-rs not found on PATH (host-side tool — is dev.embedded enabled?)" >&2
+  exit 1
+fi
+
+if [[ ! -e /dev/ttyACM* ]] && ! ls /dev/ttyACM* >/dev/null 2>&1; then
+  echo "warning: no /dev/ttyACM* visible — is the board attached?" >&2
+fi
+
+ARGS=(gdb --chip "$CHIP" --gdb-connection-string "localhost:${PORT}")
+if [[ "$RESET_HALT" -eq 1 ]]; then
+  ARGS+=(--reset-halt)
+fi
+
+echo "==> probe-rs gdb --chip ${CHIP} --gdb-connection-string localhost:${PORT}"
+echo "==> gdb: (gdb) target remote localhost:${PORT}"
+exec probe-rs "${ARGS[@]}" "$@"
