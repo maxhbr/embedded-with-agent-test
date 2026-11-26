@@ -91,18 +91,46 @@ gdb -q build/zephyr/zephyr.elf       # or any RISC-V ELF; needs symbols
 ```
 
 Verified working: register reads (`pc`), `info threads`, `monitor
-reset halt`, disassembly of the C6 ROM (`li a5,8; csrs mstatus,a5`),
-clean detach — all from inside the sandbox.
+reset halt`, memory reads, disassembly at the live PC, clean detach —
+all from inside the sandbox. Post-flash validation used exactly this:
+`monitor reset`, let the app boot, then symbolize `pc` (lands in
+`arch_cpu_idle`, our ELF) and compare `x/8i $pc` against objdump —
+byte-identical.
+
+Known limitations of the sandbox gdb against the C6:
+
+- **gdb 17.2 (nixpkgs) segfaults on `break main`** for this RISC-V
+  target (internal crash in `code_breakpoint::add_location`); its
+  abrupt death also kills the probe-rs server. Use hardware reset +
+  halt instead of software breakpoints.
+- **probe-rs cannot read the cache-mapped IROM (`0x420…`) or DROM
+  (`0x428…`) windows** while the app configures the cache itself;
+  IRAM (`0x408…`) reads work. Compare code via `x/i` at a live PC in
+  IRAM.
+- `monitor` supports only `info`, `reset`, `reset halt`.
 
 ### Flashing and serial console (host, outside the sandbox)
 
 ```bash
-probe-rs download --chip esp32c6 build/zephyr/zephyr.elf
-tio /dev/ttyACM0                      # 115200, USB-Serial-JTAG console
+scripts/flash.sh                     # esptool write-flash, mirrors Zephyr's
+                                    # esp32 runner: dio/80m/4MB at 0x0, then
+                                    # hard-reset. --erase wipes first.
+tio /dev/ttyACM0                    # 115200, USB-Serial-JTAG console
 ```
 
-An autonomous flashing tier also exists as the `agnt-embedded` agent
-user (dialout + plugdev), see the myconfig repo.
+`flash.sh` uses esptool on the post-build `zephyr.bin`, not probe-rs:
+probe-rs's ELF loader demands an ESP-IDF app descriptor
+(`esp_app_desc` in `.rodata_desc`) which Zephyr does not link into the
+ELF. The bootable image is the esptool-generated `zephyr.bin`.
+
+The board is an **ESP32-C6FH4 with 4 MB embedded flash**; the app conf
+pins `CONFIG_FLASH_SIZE=4194304` (the 8 MB default produced a wrong
+image header and a wedged debug port after boot).
+
+If the gdbserver reports `Timeout during DMI access`: power-cycle the
+board (unplug/replug — a hard reset via RTS does not reset the
+USB-Serial-JTAG unit), then retry `scripts/gdb-server.sh`, optionally
+adding `--connect-under-reset`.
 
 ## Zephyr workspace
 
