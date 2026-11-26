@@ -1,0 +1,16 @@
+# Auto-generated following the pattern of
+# github.com/maxhbr/zephyr-rail/blob/main/app/west.yml
+manifest:
+  defaults:
+    remote: zephyrproject-rtos
+  remotes:
+    - name: zephyrproject-rtos
+      url-base: https://github.com/zephyrproject-rtos
+  projects:
+    - name: zephyr
+      remote: zephyrproject-rtos
+      revision: v4.3.0
+      clone-depth: 1
+      import: true
+  self:
+    path: app

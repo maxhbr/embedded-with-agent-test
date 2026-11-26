@@ -1,0 +1,16 @@
+/*
+ * Route the console to the on-chip USB-Serial-JTAG unit, so the
+ * console is reachable on the host at /dev/ttyACM0 (the same port
+ * probe-rs uses as the debug interface).
+ */
+&usb_serial {
+	status = "okay";
+	current-speed = <115200>;
+};
+
+/ {
+	chosen {
+		zephyr,console = &usb_serial;
+		zephyr,shell-uart = &usb_serial;
+	};
+};

@@ -1,0 +1,11 @@
+# build outputs
+build/
+build.*/
+builds/
+
+# zephyr specific ignores (west workspace lives at repo root)
+/.west/
+/bootloader/
+/modules/
+/tools/
+/zephyr/

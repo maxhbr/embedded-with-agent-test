@@ -104,6 +104,68 @@ tio /dev/ttyACM0                      # 115200, USB-Serial-JTAG console
 An autonomous flashing tier also exists as the `agnt-embedded` agent
 user (dialout + plugdev), see the myconfig repo.
 
+## Zephyr workspace
+
+`app/` is a minimal Zephyr 4.3.0 application following the
+[zephyr-rail](https://github.com/maxhbr/zephyr-rail) layout:
+`app/west.yml` (manifest pinning `zephyrproject-rtos/zephyr v4.3.0`),
+`app/CMakeLists.txt`, `app/prj.conf`, `app/src/`, `app/boards/` with
+per-board conf/overlay files. The west workspace lives at the repo
+root (`.west/`, `zephyr/`, `modules/`, ... — all git-ignored).
+
+Targets:
+
+- **esp32c6_devkitc** — the real board. The overlay routes the console
+  to the on-chip USB-Serial-JTAG unit, so logs arrive at the host's
+  `/dev/ttyACM0` (the same port probe-rs debugs through).
+- **native_sim** — in-sandbox emulation, no hardware needed.
+
+### Bootstrapping inside the sandbox
+
+The mysbx-embedded profile has west, cmake, qemu, gdb — but Zephyr
+needs a few things it lacks. Two scripts close the gap:
+
+```bash
+scripts/fetch-zephyr-sdk.sh   # one-time: assemble SDK 0.17.4 in
+                              # ~/.local/share/zephyr-sdk (minimal
+                              # bundle + riscv64 toolchain + hosttools,
+                              # patchelfed to the nix glibc because the
+                              # sandbox has no /lib64)
+west init -l app && west update   # one-time: fetch the workspace
+
+. scripts/zephyr-env.sh       # every shell: PYTHONPATH for west's
+                              # python deps, SDK vars, ninja + esptool
+west build -p always -b esp32c6_devkitc -s app
+```
+
+The `PYTHONPATH` dance exists because the profile ships `west` as a
+standalone `toPythonApplication` (deliberate, see the profile file),
+while Zephyr's cmake requires `WEST_PYTHON` (the plain python3) to
+`import west` — plus `elftools` for `gen_kobject_list.py`. All the
+site-packages are already in the nix store; `zephyr-env.sh` just
+points `PYTHONPATH` at them.
+
+The SDK download needs GitHub; the sandbox network is `shared`
+(unfenced), so it just works. With `network = "proxy-only"` you would
+need `github.com`, `github.githubusercontent.com` and
+`objects.githubusercontent.com` in `allow-domains`.
+
+### Flash and debug loop
+
+```bash
+# host:  flash + gdbserver
+probe-rs download --chip esp32c6 build/zephyr/zephyr.elf
+scripts/gdb-server.sh          # [::1]:3333
+# host:  console
+tio /dev/ttyACM0
+# sandbox: debug (build here, symbols here)
+. scripts/zephyr-env.sh
+gdb -q build/zephyr/zephyr.elf
+(gdb) target remote [::1]:3333
+(gdb) monitor reset halt
+(gdb) continue
+```
+
 ## Sandbox notes
 
 - `gdb` (nixpkgs, built `--enable-targets=all`) is in the embedded
