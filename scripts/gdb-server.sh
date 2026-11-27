@@ -38,18 +38,22 @@ usage() {
   sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
   exit 1
 }
-while getopts ":c:p:rhx" opt; do
-  case "$opt" in
-    c) CHIP="$OPTARG" ;;
-    p) PORT="$OPTARG" ;;
-    r) RESET_HALT=1 ;;
-    x) CONNECT_UNDER_RESET=1 ;;
-    h) usage ;;
-    *) usage ;;
+# Manual parsing instead of getopts: the watcher passes long options
+# (--connect-under-reset), and getopts rejects anything it does not know
+# in its optstring by falling into usage. Both spellings are accepted;
+# anything unrecognised is handed to probe-rs untouched.
+EXTRA=()
+while (( $# )); do
+  case "$1" in
+    -c|--chip)             CHIP="${2:?-c needs a value}";   shift 2 ;;
+    -p|--port)             PORT="${2:?-p needs a value}";   shift 2 ;;
+    -r|--reset-halt)       RESET_HALT=1;                    shift   ;;
+    -x|--connect-under-reset) CONNECT_UNDER_RESET=1;        shift   ;;
+    -h|--help)             usage ;;
+    --)                    shift; EXTRA+=("$@"); break     ;;
+    *)                     EXTRA+=("$1");                   shift   ;;
   esac
 done
-shift $((OPTIND - 1))
-[[ "${1:-}" == "--" ]] && shift   # strip an explicit '--' separator
 
 if ! command -v probe-rs >/dev/null 2>&1; then
   echo "error: probe-rs not found on PATH (host-side tool — is dev.embedded enabled?)" >&2
@@ -70,4 +74,4 @@ fi
 
 echo "==> probe-rs gdb --chip ${CHIP} --gdb-connection-string localhost:${PORT}"
 echo "==> gdb: (gdb) target remote localhost:${PORT}"
-exec probe-rs "${ARGS[@]}" "$@"
+exec probe-rs "${ARGS[@]}" "${EXTRA[@]+"${EXTRA[@]}"}"
