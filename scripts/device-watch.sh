@@ -28,7 +28,9 @@
 #   DEBOUNCE=5 scripts/device-watch.sh      # longer debounce
 #
 # Env knobs: ARTIFACT, LOG_ROOT, DEBOUNCE, POLL, GDB_PORT, IDLE_WAIT,
-#            SERVER_WATCH=0 (do not restart a dying gdbserver)
+#            SERVER_WATCH=0 (do not restart a dying gdbserver),
+#            SETTLE (seconds between flash and debug attach, default 3),
+#            SERVER_RETRIES (attach attempts, default 3)
 set -uo pipefail
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -41,6 +43,8 @@ POLL=${POLL:-1}                  # seconds between change polls
 GDB_PORT=${GDB_PORT:-3333}
 IDLE_WAIT=${IDLE_WAIT:-120}      # max seconds to wait for a gdb client to detach
 SERVER_WATCH=${SERVER_WATCH:-1}   # restart the gdbserver if it dies
+SETTLE=${SETTLE:-3}              # seconds between flash and debug attach
+SERVER_RETRIES=${SERVER_RETRIES:-3}  # attach attempts before giving up
 FLASH_SCRIPT=${FLASH_SCRIPT:-scripts/flash.sh}
 SERVER_SCRIPT=${SERVER_SCRIPT:-scripts/gdb-server.sh}
 
@@ -152,12 +156,22 @@ stop_gdb() {
 }
 
 start_gdb() {
+	local attempt=${1:-1}
 	local logf="$RUN_DIR/gdb-server.log"
-	log "starting gdbserver"
+	local args=()
+
+	# attempt 1: plain attach; 2: attach under reset; 3+: reset-halt
+	case "$attempt" in
+		1) ;;
+		2) args+=(--connect-under-reset) ;;
+		*) args+=(--connect-under-reset --reset-halt) ;;
+	esac
+
+	log "starting gdbserver (attempt $attempt/${SERVER_RETRIES}${args[0]:+, ${args[*]}})"
 	if command -v setsid >/dev/null 2>&1; then
-		setsid nohup "$SERVER_SCRIPT" >>"$logf" 2>&1 &
+		setsid nohup "$SERVER_SCRIPT" "${args[@]}" >>"$logf" 2>&1 &
 	else
-		nohup "$SERVER_SCRIPT" >>"$logf" 2>&1 &
+		nohup "$SERVER_SCRIPT" "${args[@]}" >>"$logf" 2>&1 &
 	fi
 	local pid=$!
 	printf '%s\n' "$pid" >"$PID_FILE"
@@ -172,6 +186,26 @@ start_gdb() {
 		sleep 0.25
 	done
 	log "gdbserver did not bind :$GDB_PORT within 15s"
+	return 1
+}
+
+# retry wrapper: a wedged USB-Serial-JTAG unit often needs a reset-held
+# attach; escalate and retry instead of failing the whole deployment
+start_gdb_retrying() {
+	local attempt
+	for (( attempt = 1; attempt <= SERVER_RETRIES; attempt++ )); do
+		if start_gdb "$attempt"; then
+			return 0
+		fi
+		stop_gdb
+		if (( attempt < SERVER_RETRIES )); then
+			local backoff=$(( attempt * 2 ))
+			log "attach attempt $attempt failed; retrying in ${backoff}s"
+			mark gdb-server-retry
+			set_state retrying-gdbserver
+			sleep "$backoff"
+		fi
+	done
 	return 1
 }
 
@@ -272,6 +306,13 @@ deploy() {
 	mark flash-success
 	log "flash ok"
 
+	# The board's USB-Serial-JTAG unit stays busy right after esptool's
+	# hard reset; attaching too early yields "Timeout during DMI access".
+	if (( SETTLE > 0 )); then
+		log "settling ${SETTLE}s before debug attach"
+		sleep "$SETTLE"
+	fi
+
 	set_state starting-gdbserver
 	if (( DRY_RUN )); then
 		echo "dry run: not starting gdbserver" >"$RUN_DIR/gdb-server.log"
@@ -281,7 +322,7 @@ deploy() {
 		return 0
 	fi
 
-	if start_gdb; then
+	if start_gdb_retrying; then
 		mark gdb-server-ready
 		set_state gdb-server-ready
 		log "gdbserver ready on [::1]:$GDB_PORT (pid $(gdb_pid))"
@@ -348,7 +389,7 @@ while :; do
 			log "gdbserver died; restarting"
 			mark gdb-server-restarted
 			set_state restarting-gdbserver
-			if start_gdb; then
+			if start_gdb_retrying; then
 				set_state gdb-server-ready
 				log "gdbserver restarted (pid $(gdb_pid))"
 			else

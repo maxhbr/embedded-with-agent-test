@@ -12,6 +12,8 @@
 #   scripts/gdb-server.sh [-c CHIP] [-p PORT] [-r] [-- EXTRA_PROBE_RS_ARGS...]
 #   scripts/gdb-server.sh                      # esp32c6 on localhost:3333
 #   scripts/gdb-server.sh -r                   # reset-and-halt on attach
+#   scripts/gdb-server.sh -x                   # attach under reset (use when
+#                                              # the port is wedged: DMI timeout)
 #
 # Connect from another terminal (host side):
 #   riscv32-esp-elf-gdb build/zephyr/zephyr.elf     # or gdb-multiarch
@@ -30,16 +32,18 @@ set -euo pipefail
 CHIP="${PROBE_RS_CHIP:-esp32c6}"
 PORT="${GDB_PORT:-3333}"
 RESET_HALT=0
+CONNECT_UNDER_RESET=0
 
 usage() {
   sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
   exit 1
 }
-while getopts ":c:p:rh" opt; do
+while getopts ":c:p:rhx" opt; do
   case "$opt" in
     c) CHIP="$OPTARG" ;;
     p) PORT="$OPTARG" ;;
     r) RESET_HALT=1 ;;
+    x) CONNECT_UNDER_RESET=1 ;;
     h) usage ;;
     *) usage ;;
   esac
@@ -59,6 +63,9 @@ fi
 ARGS=(gdb --chip "$CHIP" --gdb-connection-string "localhost:${PORT}")
 if [[ "$RESET_HALT" -eq 1 ]]; then
   ARGS+=(--reset-halt)
+fi
+if [[ "$CONNECT_UNDER_RESET" -eq 1 ]]; then
+  ARGS+=(--connect-under-reset)
 fi
 
 echo "==> probe-rs gdb --chip ${CHIP} --gdb-connection-string localhost:${PORT}"

@@ -210,8 +210,12 @@ scripts/device-watch.sh --dry-run    # exercise the state machine only
 DEBOUNCE=8 scripts/device-watch.sh   # slower debounce (default 3s)
 ```
 
-Per change it: stops the previous gdbserver, flashes, starts a fresh
-gdbserver, and records the run. A gdb client attached during a new
+Per change it: stops the previous gdbserver, flashes, waits `SETTLE`
+(default 3 s), starts a fresh gdbserver, and records the run. The
+debug attach is retried up to `SERVER_RETRIES` (default 3) times,
+escalating plain -> `--connect-under-reset` -> `+ --reset-halt`; the
+ESP32-C6's USB-Serial-JTAG unit reports `Timeout during DMI access` if
+the debugger attaches too soon after esptool's hard reset. A gdb client attached during a new
 build defers the redeploy (up to `IDLE_WAIT=120`s) so a debug session
 is not cut mid-inspection. If the gdbserver dies, it is restarted
 (`SERVER_WATCH=0` disables that).
@@ -238,12 +242,14 @@ __logs/<NNN>-<hash>/        one directory per deployed artifact
 Marker files (presence = event happened; the timestamps are in
 `watcher.log`): `build-seen`, `flashing`, `flash-success`,
 `flash-failure`, `gdb-server-stopping`, `gdb-server-ready`,
-`gdb-server-failed`, `gdb-server-restarted`, `failure`.
+`gdb-server-failed`, `gdb-server-restarted`, `gdb-server-retry`,
+`failure`.
 
 State values: `waiting-for-artifact`, `deploying`,
 `waiting-for-idle-debugger`, `stopping-gdbserver`, `flashing`,
 `flash-failed`, `starting-gdbserver`, `gdb-server-ready`,
-`gdb-server-failed`, `restarting-gdbserver`, `stopped`, `idle`.
+`gdb-server-failed`, `retrying-gdbserver`, `restarting-gdbserver`,
+`stopped`, `idle`.
 
 A typical agent check, all inside the sandbox:
 
