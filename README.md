@@ -194,6 +194,37 @@ gdb -q build/zephyr/zephyr.elf
 (gdb) continue
 ```
 
+## Console vs. debugger: the USB-Serial-JTAG conflict
+
+The ESP32-C6's single USB-Serial-JTAG unit is both the serial console
+and the debug interface, so only one can own it. Zephyr's console
+driver installs an ISR on that interrupt (`serial_esp32_usb.c:
+esp_intr_alloc`); while it runs, probe-rs's DMI access starves and
+every attach fails with `Timeout during DMI access`.
+
+Two build configurations, one per need:
+
+| build | console | gdb |
+|---|---|---|
+| `scripts/build.sh` | USB-Serial-JTAG (`tio /dev/ttyACM0`) | ✗ |
+| `scripts/build.sh --debug` | none | ✓ |
+
+```bash
+scripts/build.sh --debug   # app/debug.conf + app/debug.overlay
+scripts/build.sh           # back to the normal console build
+```
+
+`--debug` disables the `usb_serial` node and drops `zephyr,console` /
+`zephyr,shell-uart` from chosen, leaving the peripheral free. Logging
+stays enabled into the deferred RAM buffer, so messages still exist for
+inspection over gdb. Switching modes changes devicetree and Kconfig, so
+`build.sh` detects the switch and rebuilds pristine automatically.
+
+Because `__logs/<run>/metadata.txt` records the artifact hash and the
+watcher logs the flash, you can always tell which configuration is on
+the device: the debug build produces a different `zephyr.bin` hash and
+no console output.
+
 ## Device loop: host-side supervisor, agent-side observation
 
 The sandbox has no `/dev/ttyACM*`, so the device loop runs on the

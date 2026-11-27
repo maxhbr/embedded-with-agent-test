@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Build the application in the sandbox with a named configuration.
+#
+#   scripts/build.sh            # normal: USB-Serial-JTAG console, no gdb
+#   scripts/build.sh --debug    # console off, peripheral free for probe-rs
+#   scripts/build.sh --pristine # force a clean configure
+#
+# The two configurations differ in the devicetree (who owns the
+# USB-Serial-JTAG peripheral) and in Kconfig, so switching between them
+# requires a pristine build; the script does that automatically when it
+# detects a mode switch.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+MODE=normal
+PRISTINE=0
+for arg in "$@"; do
+	case "$arg" in
+		--debug)    MODE=debug ;;
+		--normal)   MODE=normal ;;
+		--pristine) PRISTINE=1 ;;
+		-h|--help)  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		*) echo "build: unknown argument: $arg" >&2; exit 2 ;;
+	esac
+done
+
+# shellcheck disable=SC1091
+. scripts/zephyr-env.sh >/dev/null
+
+STAMP=build/.build-mode
+if [[ -f "$STAMP" ]]; then
+	prev=$(cat "$STAMP" 2>/dev/null || echo "")
+	if [[ "$prev" != "$MODE" ]]; then
+		echo "==> build mode $prev -> $MODE: pristine rebuild"
+		PRISTINE=1
+	fi
+fi
+
+EXTRA=()
+if [[ $PRISTINE -eq 1 ]]; then
+	EXTRA+=(-p always)
+fi
+
+if [[ "$MODE" == debug ]]; then
+	echo "==> debug build: console off, USB-Serial-JTAG free for probe-rs"
+	west build "${EXTRA[@]}" -b esp32c6_devkitc -s app -- \
+		-DEXTRA_CONF_FILE=debug.conf \
+		-DEXTRA_DTC_OVERLAY_FILE=debug.overlay
+else
+	echo "==> normal build: USB-Serial-JTAG console"
+	west build "${EXTRA[@]}" -b esp32c6_devkitc -s app
+fi
+
+mkdir -p build
+printf '%s\n' "$MODE" >"$STAMP"
+echo "==> built ($MODE): build/zephyr/zephyr.bin"

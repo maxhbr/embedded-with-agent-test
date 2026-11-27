@@ -1,0 +1,24 @@
+/*
+ * Debug build: hand the USB-Serial-JTAG peripheral to the debugger.
+ *
+ * The console driver installs an ISR on the USB-Serial-JTAG interrupt
+ * (serial_esp32_usb.c: esp_intr_alloc) and services packets there.
+ * probe-rs drives its DMI access over the same peripheral, so with the
+ * console live every attach fails with "Timeout during DMI access".
+ * Disabling the node and removing the console chosen entries leaves the
+ * peripheral free for gdb.
+ *
+ * Use together with app/debug.conf:
+ *   west build -b esp32c6_devkitc -s app -- \
+ *     -DEXTRA_CONF_FILE=debug.conf -DEXTRA_DTC_OVERLAY_FILE=debug.overlay
+ * or simply scripts/build.sh --debug
+ */
+
+&usb_serial {
+	status = "disabled";
+};
+
+&{/chosen} {
+	/delete-property/ zephyr,console;
+	/delete-property/ zephyr,shell-uart;
+};
