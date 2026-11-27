@@ -1,0 +1,370 @@
+#!/usr/bin/env bash
+# device-watch.sh — host-side build → flash → gdbserver supervisor.
+#
+# Runs on the HOST (it needs /dev/ttyACM0). Watches the build artifact,
+# and on every change (debounced) it stops the old gdbserver, flashes
+# the new image, starts a fresh gdbserver, and records everything under
+# __logs/<index>-<hash>/. An agent inside the mysbx sandbox cannot touch
+# the host, but the repo is bound read-write — so it observes the whole
+# deployment by reading those files.
+#
+# Contract for the sandbox agent (see README "Device loop" section):
+#   __logs/latest -> current run dir
+#   __logs/state               one-line global state
+#   __logs/watcher-heartbeat   updated every poll (proves the loop lives)
+#   <run>/state                same, per run
+#   <run>/metadata.txt         build/flash metadata
+#   <run>/artifact.bin(+sha256) exact bytes that were flashed
+#   <run>/fetch.log            esptool output
+#   <run>/gdb-server.log       gdbserver output
+#   markers: build-seen flashing flash-success flash-failure
+#            gdb-server-stopping gdb-server-ready gdb-server-failed
+#            gdb-server-restarted failure
+#
+# Usage:
+#   scripts/device-watch.sh                 # watch forever
+#   scripts/device-watch.sh --once          # deploy the current build, then exit
+#   scripts/device-watch.sh --dry-run       # exercise the state machine only
+#   DEBOUNCE=5 scripts/device-watch.sh      # longer debounce
+#
+# Env knobs: ARTIFACT, LOG_ROOT, DEBOUNCE, POLL, GDB_PORT, IDLE_WAIT,
+#            SERVER_WATCH=0 (do not restart a dying gdbserver)
+set -uo pipefail
+
+REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$REPO_ROOT" || exit 1
+
+ARTIFACT=${ARTIFACT:-build/zephyr/zephyr.bin}
+LOG_ROOT=${LOG_ROOT:-__logs}
+DEBOUNCE=${DEBOUNCE:-3}          # seconds the artifact hash must stay constant
+POLL=${POLL:-1}                  # seconds between change polls
+GDB_PORT=${GDB_PORT:-3333}
+IDLE_WAIT=${IDLE_WAIT:-120}      # max seconds to wait for a gdb client to detach
+SERVER_WATCH=${SERVER_WATCH:-1}   # restart the gdbserver if it dies
+FLASH_SCRIPT=${FLASH_SCRIPT:-scripts/flash.sh}
+SERVER_SCRIPT=${SERVER_SCRIPT:-scripts/gdb-server.sh}
+
+ONCE=0
+DRY_RUN=0
+for arg in "$@"; do
+	case "$arg" in
+		--once)    ONCE=1 ;;
+		--dry-run) DRY_RUN=1 ;;
+		-h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		*) echo "device-watch: unknown argument: $arg" >&2; exit 2 ;;
+	esac
+done
+
+mkdir -p "$LOG_ROOT" || { echo "device-watch: cannot create $LOG_ROOT" >&2; exit 1; }
+
+# ---- single instance -------------------------------------------------------
+# flock is util-linux (present on the host, not in the sandbox tool set);
+# fall back to a pidfile check so the loop still guards against doubles.
+if command -v flock >/dev/null 2>&1; then
+	exec 9>"$LOG_ROOT/.watcher.lock"
+	if ! flock -n 9; then
+		echo "device-watch: another watcher holds $LOG_ROOT/.watcher.lock" >&2
+		exit 1
+	fi
+else
+	if [[ -f "$LOG_ROOT/watcher.pid" ]] && kill -0 "$(cat "$LOG_ROOT/watcher.pid" 2>/dev/null)" 2>/dev/null; then
+		echo "device-watch: watcher already running (pid $(cat "$LOG_ROOT/watcher.pid"))" >&2
+		exit 1
+	fi
+fi
+
+PID_FILE="$LOG_ROOT/.gdb-server.pid"
+RUN_DIR=""
+LAST_HASH=""
+
+log() {
+	local msg="[$(date -Is)] $*"
+	printf '%s\n' "$msg"
+	if [[ -n "$RUN_DIR" && -d "$RUN_DIR" ]]; then
+		printf '%s\n' "$msg" >>"$RUN_DIR/watcher.log"
+	fi
+	printf '%s\n' "$msg" >>"$LOG_ROOT/watcher.log"
+}
+
+# atomic single-line state file; never let the agent read a partial line
+set_state() {
+	local s=$1
+	printf '%s\n' "$s" >"$LOG_ROOT/state.tmp.$$" &&
+		mv -f "$LOG_ROOT/state.tmp.$$" "$LOG_ROOT/state"
+	if [[ -n "$RUN_DIR" && -d "$RUN_DIR" ]]; then
+		printf '%s\n' "$s" >"$RUN_DIR/state.tmp.$$" &&
+			mv -f "$RUN_DIR/state.tmp.$$" "$RUN_DIR/state"
+	fi
+}
+
+mark() {
+	[[ -n "$RUN_DIR" && -d "$RUN_DIR" ]] && : >"$RUN_DIR/$1"
+}
+
+artifact_hash() {
+	[[ -f "$ARTIFACT" ]] || return 1
+	sha256sum "$ARTIFACT" 2>/dev/null | cut -c1-16
+}
+
+# the port probe-rs binds; /proc/net/tcp{,6} list local_address:port in hex
+port_hex() { printf '%04X' "$GDB_PORT"; }
+
+port_listening() {
+	local hex
+	hex=$(port_hex)
+	awk -v p=":$hex" 'FNR>1 && $2 ~ p"$" && $4=="0A" {f=1} END{exit !f}' \
+		/proc/net/tcp /proc/net/tcp6 2>/dev/null
+}
+
+client_connected() {
+	local hex
+	hex=$(port_hex)
+	awk -v p=":$hex" 'FNR>1 && $4=="01" && $2 ~ p"$" {c++} END{exit !c}' \
+		/proc/net/tcp /proc/net/tcp6 2>/dev/null
+}
+
+pid_alive() { [[ -n "${1:-}" ]] && kill -0 "$1" 2>/dev/null; }
+
+gdb_pid() {
+	[[ -f "$PID_FILE" ]] && cat "$PID_FILE" 2>/dev/null
+}
+
+stop_gdb() {
+	local pid
+	pid=$(gdb_pid)
+	if pid_alive "$pid"; then
+		log "stopping gdbserver (pid $pid)"
+		kill -TERM "$pid" 2>/dev/null
+		for _ in $(seq 1 50); do
+			pid_alive "$pid" || break
+			sleep 0.1
+		done
+		pid_alive "$pid" && kill -KILL "$pid" 2>/dev/null
+	fi
+	# stray probe-rs gdb from an earlier watcher run
+	pkill -f "probe-rs gdb --chip esp32c6" 2>/dev/null
+	rm -f "$PID_FILE"
+	# wait for the port to be released so the flash can open the device
+	for _ in $(seq 1 50); do
+		port_listening || break
+		sleep 0.1
+	done
+}
+
+start_gdb() {
+	local logf="$RUN_DIR/gdb-server.log"
+	log "starting gdbserver"
+	if command -v setsid >/dev/null 2>&1; then
+		setsid nohup "$SERVER_SCRIPT" >>"$logf" 2>&1 &
+	else
+		nohup "$SERVER_SCRIPT" >>"$logf" 2>&1 &
+	fi
+	local pid=$!
+	printf '%s\n' "$pid" >"$PID_FILE"
+	printf '%s\n' "$pid" >>"$RUN_DIR/gdb-server.pids"
+
+	for _ in $(seq 1 60); do
+		if ! pid_alive "$pid"; then
+			log "gdbserver exited during startup"
+			return 1
+		fi
+		port_listening && return 0
+		sleep 0.25
+	done
+	log "gdbserver did not bind :$GDB_PORT within 15s"
+	return 1
+}
+
+wait_for_idle() {
+	local waited=0
+	while client_connected; do
+		if (( waited == 0 )); then
+			log "gdb client attached; deferring redeploy"
+			set_state waiting-for-idle-debugger
+		fi
+		(( waited >= IDLE_WAIT )) && { log "idle wait exceeded; deploying anyway"; return 0; }
+		sleep 1
+		(( waited++ ))
+	done
+}
+
+next_index() {
+	local max=0 n
+	for d in "$LOG_ROOT"/[0-9]*-*; do
+		[[ -d "$d" ]] || continue
+		n=${d##*/}
+		n=${n%%-*}
+		[[ $n =~ ^[0-9]+$ ]] || continue
+		(( n > max )) && max=$n
+	done
+	echo $(( max + 1 ))
+}
+
+write_metadata() {
+	local hash=$1
+	{
+		echo "index:        $(basename "$RUN_DIR")"
+		echo "artifact:     $ARTIFACT"
+		echo "artifact_sha: $hash"
+		echo "artifact_bytes: $(stat -c %s "$ARTIFACT" 2>/dev/null)"
+		echo "git_commit:   $(git rev-parse HEAD 2>/dev/null)"
+		echo "git_short:    $(git rev-parse --short HEAD 2>/dev/null)"
+		echo "git_dirty:    $(git diff --quiet 2>/dev/null && echo no || echo yes)"
+		echo "git_branch:   $(git rev-parse --abbrev-ref HEAD 2>/dev/null)"
+		echo "started:      $(date -Is)"
+		echo "host:         $(uname -n)"
+		echo "kernel:       $(uname -r)"
+		echo "gdb_port:     $GDB_PORT"
+		echo "dry_run:      $DRY_RUN"
+	} >"$RUN_DIR/metadata.txt"
+}
+
+deploy() {
+	local hash=$1 idx start end rc
+	idx=$(next_index)
+	RUN_DIR="$LOG_ROOT/$(printf '%03d' "$idx")-$hash"
+	mkdir -p "$RUN_DIR" || return 1
+
+	ln -sfn "$(basename "$RUN_DIR")" "$LOG_ROOT/latest"
+	set_state deploying
+	mark build-seen
+	write_metadata "$hash"
+
+	# exact bytes that go to the device, hash-verifiable by the agent
+	if ! cp -f "$ARTIFACT" "$RUN_DIR/artifact.bin" 2>/dev/null; then
+		log "cannot copy artifact"
+		mark failure
+		set_state failed
+		return 1
+	fi
+	sha256sum "$RUN_DIR/artifact.bin" >"$RUN_DIR/artifact.sha256" 2>/dev/null
+
+	log "deploying build $hash -> $RUN_DIR"
+	wait_for_idle
+
+	set_state stopping-gdbserver
+	mark gdb-server-stopping
+	stop_gdb
+
+	if (( DRY_RUN )); then
+		sleep 1
+		echo "dry run: not flashing" >"$RUN_DIR/flash.log"
+		rc=0
+	else
+		set_state flashing
+		mark flashing
+		start=$(date +%s)
+		"$FLASH_SCRIPT" >"$RUN_DIR/flash.log" 2>&1
+		rc=$?
+		end=$(date +%s)
+		echo "flash_seconds: $(( end - start ))" >>"$RUN_DIR/metadata.txt"
+	fi
+
+	if (( rc != 0 )); then
+		log "flash failed (rc=$rc) — see $RUN_DIR/flash.log"
+		mark flash-failure
+		mark failure
+		printf 'flash-failed rc=%d\n' "$rc" >"$RUN_DIR/state.tmp.$$" &&
+			mv -f "$RUN_DIR/state.tmp.$$" "$RUN_DIR/state"
+		set_state flash-failed
+		return 1
+	fi
+	mark flash-success
+	log "flash ok"
+
+	set_state starting-gdbserver
+	if (( DRY_RUN )); then
+		echo "dry run: not starting gdbserver" >"$RUN_DIR/gdb-server.log"
+		mark gdb-server-ready
+		set_state gdb-server-ready
+		log "dry run complete for build $hash"
+		return 0
+	fi
+
+	if start_gdb; then
+		mark gdb-server-ready
+		set_state gdb-server-ready
+		log "gdbserver ready on [::1]:$GDB_PORT (pid $(gdb_pid))"
+		return 0
+	fi
+
+	mark gdb-server-failed
+	mark failure
+	set_state gdb-server-failed
+	return 1
+}
+
+cleanup() {
+	log "shutting down"
+	stop_gdb
+	set_state stopped
+	rm -f "$LOG_ROOT/watcher.pid"
+	exit 0
+}
+trap cleanup INT TERM
+
+printf '%s\n' "$$" >"$LOG_ROOT/watcher.pid"
+log "watching $ARTIFACT (debounce ${DEBOUNCE}s, poll ${POLL}s, port $GDB_PORT)"
+[[ $DRY_RUN -eq 1 ]] && log "DRY RUN: no flashing, no gdbserver"
+
+while :; do
+	date -Is >"$LOG_ROOT/watcher-heartbeat"
+
+	hash=$(artifact_hash) || hash=""
+	if [[ -z "$hash" ]]; then
+		[[ -f "$LOG_ROOT/state" ]] || set_state waiting-for-artifact
+		[[ "$(cat "$LOG_ROOT/state" 2>/dev/null)" != "waiting-for-artifact" ]] &&
+			set_state waiting-for-artifact
+		sleep "$POLL"
+		continue
+	fi
+
+	if [[ "$hash" != "$LAST_HASH" ]]; then
+		# debounce: the hash must stay constant for DEBOUNCE seconds
+		stable=0
+		cur=$hash
+		while (( stable < DEBOUNCE )); do
+			sleep 1
+			new=$(artifact_hash) || new=""
+			if [[ "$new" == "$cur" ]]; then
+				(( stable++ ))
+			else
+				cur=$new
+				stable=0
+				[[ -z "$cur" ]] && break
+			fi
+		done
+		if [[ -n "$cur" ]]; then
+			deploy "$cur"
+			LAST_HASH=$cur
+		fi
+		(( ONCE )) && break
+		continue
+	fi
+
+	# gdbserver watchdog
+	if (( SERVER_WATCH && ! DRY_RUN )) && [[ "$(cat "$LOG_ROOT/state" 2>/dev/null)" == "gdb-server-ready" ]]; then
+		if ! pid_alive "$(gdb_pid)"; then
+			log "gdbserver died; restarting"
+			mark gdb-server-restarted
+			set_state restarting-gdbserver
+			if start_gdb; then
+				set_state gdb-server-ready
+				log "gdbserver restarted (pid $(gdb_pid))"
+			else
+				mark gdb-server-failed
+				set_state gdb-server-failed
+			fi
+		fi
+	fi
+
+	sleep "$POLL"
+done
+
+(( DRY_RUN )) || stop_gdb
+# do not mask a failure/never-served state on a --once exit
+cur=$(cat "$LOG_ROOT/state" 2>/dev/null)
+case "$cur" in
+	flash-failed|gdb-server-failed|failed) log "exiting with state: $cur" ;;
+	*) set_state idle ;;
+esac

@@ -1,16 +1,98 @@
 /*
- * Route the console to the on-chip USB-Serial-JTAG unit, so the
- * console is reachable on the host at /dev/ttyACM0 (the same port
- * probe-rs uses as the debug interface).
+ * DIYmore/Waveshare ESP32-C6-LCD-1.3: 1.3" 240x240 ST7789V2 on SPI2.
+ *
+ * Pinout from the vendor demo (waveshareteam/ESP32-C6-LCD-1.3,
+ * examples/arduino/examples/LVGL_Arduino/Display_ST7789.h):
+ *   MISO 5, MOSI 6, SCLK 7, LCD CS 14, LCD DC 15, LCD RST 21, BL 22.
+ *
+ * The esp32c6_devkitc board file owns spi2's pinctrl; we override it
+ * with this board's pins.
+ */
+
+#include <dt-bindings/pinctrl/esp32c6-pinctrl.h>
+#include <zephyr/dt-bindings/pinctrl/esp-pinctrl-common.h>
+
+/ {
+	lcd_backlight {
+		compatible = "gpio-leds";
+		lcd_bl: lcd_bl {
+			gpios = <&gpio0 22 GPIO_ACTIVE_HIGH>;
+			label = "LCD backlight";
+		};
+	};
+};
+
+&pinctrl {
+	lcd_spi_default: lcd_spi_default {
+		group1 {
+			pinmux = <SPIM2_SCLK_GPIO7>,
+				 <SPIM2_CSEL_GPIO14>;
+		};
+		group2 {
+			pinmux = <SPIM2_MOSI_GPIO6>;
+			output-low;
+		};
+	};
+};
+
+&spi2 {
+	status = "okay";
+	pinctrl-0 = <&lcd_spi_default>;
+	pinctrl-names = "default";
+};
+
+/ {
+	mipi_dbi {
+		compatible = "zephyr,mipi-dbi-spi";
+		spi-dev = <&spi2>;
+		dc-gpios = <&gpio0 15 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&gpio0 21 GPIO_ACTIVE_HIGH>;
+		write-only;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		lcd_st7789v: st7789v@0 {
+			compatible = "sitronix,st7789v";
+			reg = <0>;
+			/* panel params: same 240x240 panel as esp32s3_eye */
+			width = <240>;
+			height = <240>;
+			x-offset = <0>;
+			y-offset = <0>;
+			vcom = <0x19>;
+			gctrl = <0x35>;
+			vrhs = <0x12>;
+			vdvs = <0x20>;
+			mdac = <0x00>;
+			gamma = <0x01>;
+			colmod = <0x55>;
+			lcm = <0x2c>;
+			porch-param = [0c 0c 00 33 33];
+			cmd2en-param = [5a 69 02 01];
+			pwctrl1-param = [a4 a1];
+			pvgam-param = [D0 04 0D 11 13 2B 3F 54 4C 18 0D 0B 1F 23];
+			nvgam-param = [D0 04 0C 11 13 2C 3F 44 51 2F 1F 1F 20 23];
+			ram-param = [00 F0];
+			rgb-param = [CD 08 14];
+			mipi-max-frequency = <40000000>;
+			mipi-mode = "MIPI_DBI_MODE_SPI_4WIRE";
+		};
+	};
+
+};
+
+/*
+ * Console on the on-chip USB-Serial-JTAG unit, so logs arrive at the
+ * host's /dev/ttyACM0 (the same port probe-rs debugs through).
  */
 &usb_serial {
 	status = "okay";
 	current-speed = <115200>;
 };
 
-/ {
-	chosen {
-		zephyr,console = &usb_serial;
-		zephyr,shell-uart = &usb_serial;
-	};
+/* separate from the /chosen the board dtsi defines, so the merge
+ * order does not matter and the labels are resolved by then */
+&{/chosen} {
+	zephyr,console = &usb_serial;
+	zephyr,shell-uart = &usb_serial;
+	zephyr,display = &lcd_st7789v;
 };

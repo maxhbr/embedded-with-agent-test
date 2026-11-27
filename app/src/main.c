@@ -2,16 +2,67 @@
 
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
-#include <zephyr/sys/reboot.h>
+#include <zephyr/drivers/display.h>
+#include <zephyr/drivers/gpio.h>
+
+#ifdef CONFIG_CHARACTER_FRAMEBUFFER
+#include <zephyr/display/cfb.h>
+#endif
 
 LOG_MODULE_REGISTER(main, CONFIG_LOG_DEFAULT_LEVEL);
 
 #define MAIN_PERIOD K_SECONDS(5)
+#define LCD_BL_NODE DT_NODELABEL(lcd_bl)
+
+static void display_demo(void)
+{
+#ifdef CONFIG_CHARACTER_FRAMEBUFFER
+	const struct device *const disp = DEVICE_DT_GET(DT_CHOSEN(zephyr_display));
+	static const struct gpio_dt_spec bl = GPIO_DT_SPEC_GET(LCD_BL_NODE, gpios);
+	struct display_capabilities caps;
+	int err;
+
+	if (!device_is_ready(disp)) {
+		LOG_ERR("display not ready");
+		return;
+	}
+
+	display_get_capabilities(disp, &caps);
+	LOG_INF("display %s ready (%ux%u)", disp->name,
+		caps.x_resolution, caps.y_resolution);
+
+	err = display_blanking_off(disp);
+	if (err) {
+		LOG_WRN("blanking off: %d", err);
+	}
+
+	if (gpio_is_ready_dt(&bl)) {
+		err = gpio_pin_configure_dt(&bl, GPIO_OUTPUT_ACTIVE);
+		if (err) {
+			LOG_WRN("backlight: %d", err);
+		}
+	}
+
+	err = cfb_framebuffer_init(disp);
+	if (err) {
+		LOG_ERR("cfb_framebuffer_init: %d", err);
+		return;
+	}
+
+	cfb_framebuffer_clear(disp, false);
+	cfb_print(disp, "hello from", 40, 60);
+	cfb_print(disp, "mysbx sandbox", 20, 90);
+	err = cfb_framebuffer_finalize(disp);
+	LOG_INF("cfb drawn: %d", err);
+#endif
+}
 
 int main(void)
 {
 	LOG_INF("hello from the ESP32-C6 (commit %s)", BUILD_COMMIT);
 	LOG_INF("board: %s", CONFIG_BOARD);
+
+	display_demo();
 
 	for (int i = 0;; ++i) {
 		k_msleep(5000);

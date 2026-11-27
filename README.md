@@ -194,6 +194,73 @@ gdb -q build/zephyr/zephyr.elf
 (gdb) continue
 ```
 
+## Device loop: host-side supervisor, agent-side observation
+
+The sandbox has no `/dev/ttyACM*`, so the device loop runs on the
+**host**. `scripts/device-watch.sh` supervises it, and the sandbox
+agent — which cannot touch the host — observes everything by reading
+files in the repo (bound read-write).
+
+### On the host
+
+```bash
+scripts/device-watch.sh              # watch build/, deploy on change
+scripts/device-watch.sh --once       # deploy the current build, exit
+scripts/device-watch.sh --dry-run    # exercise the state machine only
+DEBOUNCE=8 scripts/device-watch.sh   # slower debounce (default 3s)
+```
+
+Per change it: stops the previous gdbserver, flashes, starts a fresh
+gdbserver, and records the run. A gdb client attached during a new
+build defers the redeploy (up to `IDLE_WAIT=120`s) so a debug session
+is not cut mid-inspection. If the gdbserver dies, it is restarted
+(`SERVER_WATCH=0` disables that).
+
+### For the agent (read these, do not write them)
+
+```
+__logs/state                one line: the current state
+__logs/latest -> <run>      symlink to the newest run directory
+__logs/watcher-heartbeat    timestamp, refreshed every poll (loop alive)
+__logs/watcher.log          the supervisor's own log
+__logs/<NNN>-<hash>/        one directory per deployed artifact
+    state                   that run's last state
+    metadata.txt            artifact sha/size, git commit/branch/dirty,
+                            host, kernel, timings
+    artifact.bin            the exact bytes that were flashed
+    artifact.sha256         verify them yourself
+    flash.log               esptool output (errors land here)
+    gdb-server.log          gdbserver output
+    watcher.log             what the supervisor did for this run
+    build-seen              markers, see below
+```
+
+Marker files (presence = event happened; the timestamps are in
+`watcher.log`): `build-seen`, `flashing`, `flash-success`,
+`flash-failure`, `gdb-server-stopping`, `gdb-server-ready`,
+`gdb-server-failed`, `gdb-server-restarted`, `failure`.
+
+State values: `waiting-for-artifact`, `deploying`,
+`waiting-for-idle-debugger`, `stopping-gdbserver`, `flashing`,
+`flash-failed`, `starting-gdbserver`, `gdb-server-ready`,
+`gdb-server-failed`, `restarting-gdbserver`, `stopped`, `idle`.
+
+A typical agent check, all inside the sandbox:
+
+```bash
+state=$(cat __logs/state)
+run=$(readlink -f __logs/latest)
+sha256sum -c "$run/artifact.sha256"     # what is on the device
+cat "$run/metadata.txt"
+tail -20 "$run/flash.log" "$run/gdb-server.log"
+# then debug against the freshly flashed image:
+gdb -q "$run/../.."/build/zephyr/zephyr.elf   # or build/zephyr/zephyr.elf
+(gdb) target remote [::1]:3333
+```
+
+A heartbeat older than a few polls means the host-side loop is gone —
+the device will not be redeployed until someone restarts it.
+
 ## Sandbox notes
 
 - `gdb` (nixpkgs, built `--enable-targets=all`) is in the embedded

@@ -9,3 +9,4 @@ builds/
 /modules/
 /tools/
 /zephyr/
+__logs/
