@@ -1,0 +1,15 @@
+/*
+ * No-display build: used only to bisect the "Timeout during DMI access"
+ * failure. Removes the whole display stack from the image while keeping
+ * the app's behaviour otherwise identical.
+ *
+ *   scripts/build.sh --no-display
+ */
+
+&{/chosen} {
+	/delete-property/ zephyr,display;
+};
+
+&spi2 {
+	status = "disabled";
+};

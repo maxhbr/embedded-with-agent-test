@@ -3,6 +3,7 @@
 #
 #   scripts/build.sh            # normal: USB-Serial-JTAG console, no gdb
 #   scripts/build.sh --debug    # console off, peripheral free for probe-rs
+#   scripts/build.sh --no-display  # bisect: no display stack at all
 #   scripts/build.sh --pristine # force a clean configure
 #
 # The two configurations differ in the devicetree (who owns the
@@ -16,9 +17,10 @@ MODE=normal
 PRISTINE=0
 for arg in "$@"; do
 	case "$arg" in
-		--debug)    MODE=debug ;;
-		--normal)   MODE=normal ;;
-		--pristine) PRISTINE=1 ;;
+		--debug)      MODE=debug ;;
+		--normal)     MODE=normal ;;
+		--no-display) MODE=no-display ;;
+		--pristine)   PRISTINE=1 ;;
 		-h|--help)  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 		*) echo "build: unknown argument: $arg" >&2; exit 2 ;;
 	esac
@@ -36,6 +38,25 @@ if [[ -f "$STAMP" ]]; then
 	fi
 fi
 
+# A build dir configured elsewhere (typically on the host, whose
+# ZEPHYR_SDK_INSTALL_DIR is a home path that does not exist in the
+# sandbox) poisons every later build here with
+# "Could not find a package configuration file provided by Zephyr-sdk".
+# Detect the mismatch and reconfigure from scratch instead of failing.
+if [[ -f build/CMakeCache.txt ]]; then
+	cached_sdk=$(sed -n 's/^ZEPHYR_SDK_INSTALL_DIR:INTERNAL=//p' build/CMakeCache.txt | head -1)
+	if [[ -n "${cached_sdk:-}" && "$cached_sdk" != "$ZEPHYR_SDK_INSTALL_DIR" ]]; then
+		echo "==> build dir was configured with ZEPHYR_SDK_INSTALL_DIR=$cached_sdk"
+		echo "    but this shell uses $ZEPHYR_SDK_INSTALL_DIR: pristine rebuild"
+		PRISTINE=1
+	fi
+	if ! grep -q "^ZEPHYR_SDK_INSTALL_DIR:INTERNAL=${ZEPHYR_SDK_INSTALL_DIR}$" build/CMakeCache.txt \
+	   && [[ -z "${cached_sdk:-}" ]]; then
+		echo "==> build dir has no usable SDK pin: pristine rebuild"
+		PRISTINE=1
+	fi
+fi
+
 EXTRA=()
 if [[ $PRISTINE -eq 1 ]]; then
 	EXTRA+=(-p always)
@@ -46,6 +67,11 @@ if [[ "$MODE" == debug ]]; then
 	west build "${EXTRA[@]}" -b esp32c6_devkitc -s app -- \
 		-DEXTRA_CONF_FILE=debug.conf \
 		-DEXTRA_DTC_OVERLAY_FILE=debug.overlay
+elif [[ "$MODE" == no-display ]]; then
+	echo "==> no-display build (bisect): no ST7789V/SPI2 at all"
+	west build "${EXTRA[@]}" -b esp32c6_devkitc -s app -- \
+		-DEXTRA_CONF_FILE=no-display.conf \
+		-DEXTRA_DTC_OVERLAY_FILE=no-display.overlay
 else
 	echo "==> normal build: USB-Serial-JTAG console"
 	west build "${EXTRA[@]}" -b esp32c6_devkitc -s app

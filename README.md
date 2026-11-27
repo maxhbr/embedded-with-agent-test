@@ -194,6 +194,20 @@ gdb -q build/zephyr/zephyr.elf
 (gdb) continue
 ```
 
+## Build environment gotcha: one build dir, two homes
+
+`build/` must be configured by the environment that will compile it.
+`scripts/build.sh` on the host pins `ZEPHYR_SDK_INSTALL_DIR` to
+`/home/<user>/...`, which does not exist inside the sandbox; a later
+sandbox build then reuses that cache and dies with
+
+    Could not find a package configuration file provided by "Zephyr-sdk"
+
+`build.sh` now reads the cached `ZEPHYR_SDK_INSTALL_DIR` and forces a
+pristine reconfigure when it disagrees with the current shell, so the
+error self-heals. If you ever see the message above anyway, the manual
+equivalent is `scripts/build.sh --pristine`.
+
 ## Console vs. debugger: the USB-Serial-JTAG conflict
 
 The ESP32-C6's single USB-Serial-JTAG unit is both the serial console

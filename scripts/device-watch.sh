@@ -189,6 +189,45 @@ start_gdb() {
 	return 1
 }
 
+# Capture what the host can see about the probe, so a failure is
+# diagnosable from the sandbox without access to the host. Runs only
+# after every attach attempt failed.
+capture_probe_diagnostics() {
+	local out="$RUN_DIR/probe-diagnostics.txt"
+	{
+		echo "=== captured: $(date -Is)"
+		echo "=== probe-rs version"
+		probe-rs --version 2>&1 | head -2
+		echo
+		echo "=== probe-rs list (visible probes)"
+		probe-rs list 2>&1 | head -20
+		echo
+		echo "=== devices"
+		ls -l /dev/ttyACM* /dev/ttyUSB* 2>&1
+		ls -l /dev/serial/by-id/ 2>&1 | sed 's/^/  /'
+		echo
+		echo "=== usb descriptors (Espressif)"
+		for d in /sys/bus/usb/devices/*/; do
+			v=$(cat "$d/idVendor" 2>/dev/null) || continue
+			[[ "$v" == "303a" ]] || continue
+			echo "  $d"
+			echo "    idVendor  $(cat "$d/idVendor" 2>/dev/null)"
+			echo "    idProduct $(cat "$d/idProduct" 2>/dev/null)"
+			echo "    product   $(cat "$d/product" 2>/dev/null)"
+			echo "    serial    $(cat "$d/serial" 2>/dev/null)"
+			echo "    driver    $(basename "$(readlink -f "$d/driver" 2>/dev/null)" 2>/dev/null)"
+		done
+		echo
+		echo "=== kernel messages mentioning usb/tty/jtag (last 40)"
+		dmesg 2>/dev/null | grep -iE "usb|ttyacm|jtag|cdc_acm" | tail -40 \
+			|| echo "  (dmesg not readable without privileges)"
+		echo
+		echo "=== configured chip / port"
+		echo "  chip=$CHIP port=$GDB_PORT"
+	} >"$out" 2>&1
+	log "probe diagnostics written to $out"
+}
+
 # retry wrapper: a wedged USB-Serial-JTAG unit often needs a reset-held
 # attach; escalate and retry instead of failing the whole deployment
 start_gdb_retrying() {
@@ -331,6 +370,7 @@ deploy() {
 
 	mark gdb-server-failed
 	mark failure
+	capture_probe_diagnostics
 	set_state gdb-server-failed
 	return 1
 }
