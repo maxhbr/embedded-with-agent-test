@@ -239,6 +239,36 @@ watcher logs the flash, you can always tell which configuration is on
 the device: the debug build produces a different `zephyr.bin` hash and
 no console output.
 
+## Watching the panel: webcam frames
+
+The driver can report success while the panel stays dark, so the
+ST7789V needs a visual check. `scripts/recordWebcamToJpg.sh` runs on
+the **host** (the sandbox cannot open `/dev/video*`), captures the
+Logitech BRIO pointed at the device, and writes into the repo, so the
+sandbox agent reads the newest frame as a plain file:
+
+```bash
+# host
+scripts/recordWebcamToJpg.sh                 # 1 fps into __webcam/shot.jpg
+scripts/recordWebcamToJpg.sh --once          # single frame
+scripts/recordWebcamToJpg.sh --interval 0.5 --width 1280 --height 720
+```
+
+```bash
+# sandbox: look at the panel
+ls -l __webcam/shot.jpg && cat __webcam/latest.txt && cat __webcam/state
+```
+
+Files: `__webcam/shot.jpg` (newest, replaced atomically via a temp
+file), `latest.txt` (timestamp), `state` (`ok` | `no-device` |
+`capture-failed` | `stopped`), `capture.log` (ffmpeg stderr), and
+`frames/` (rolling archive, `FPS_KEEP` = 10 by default). The camera is
+selected by VID:PID `046d:085e` through sysfs rather than a
+`/dev/videoN` name, because the node numbers move with enumeration
+order; the script tries each node of that camera until one yields a
+frame. Resolution defaults to 1920x1080 — use the smaller default if
+the BRIO is slow to start.
+
 ## Device loop: host-side supervisor, agent-side observation
 
 The sandbox has no `/dev/ttyACM*`, so the device loop runs on the
