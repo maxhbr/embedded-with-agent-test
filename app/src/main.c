@@ -45,7 +45,10 @@ static void display_demo(void)
 
 	err = cfb_framebuffer_init(disp);
 	if (err) {
-		LOG_ERR("cfb_framebuffer_init: %d", err);
+		/* -ENOMEM here means CONFIG_HEAP_MEM_POOL_SIZE is too small:
+		 * cfb k_malloc()s x_res*y_res/8 bytes for its 1bpp buffer. */
+		LOG_ERR("cfb_framebuffer_init failed (%d)%s", err,
+			err == -ENOMEM ? " — raise CONFIG_HEAP_MEM_POOL_SIZE" : "");
 		return;
 	}
 
