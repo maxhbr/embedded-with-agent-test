@@ -146,8 +146,9 @@ static const uint8_t font5x7[95][7] = {
 
 /* Blit one glyph magnified by FONT_SCALE. Each scaled pixel row is
  * pushed as a single write, so the SPI traffic never needs a frame
- * buffer. Destination coordinates are mirrored first, because the panel
- * presents our frames rotated 180 degrees. */
+ * buffer. Coordinates are plain: what we write is what the controller
+ * stores, and any rotation of the physical panel is somebody else's
+ * problem (it is mounted rotated). */
 static int draw_glyph(const struct device *disp, char c, int x, int y,
 		      uint16_t fg, uint16_t bg)
 {
@@ -161,9 +162,10 @@ static int draw_glyph(const struct device *disp, char c, int x, int y,
 	g = font5x7[idx];
 
 	for (int row = 0; row < FONT_H; row++) {
-		/* the glyph row, magnified horizontally */
 		int col = 0;
 
+		/* the glyph row, magnified horizontally, plus one column of
+		 * spacing so neighbouring glyphs never touch */
 		for (int cx = 0; cx < FONT_W; cx++) {
 			bool on = (g[row] >> (4 - cx)) & 1;
 
@@ -175,25 +177,9 @@ static int draw_glyph(const struct device *disp, char c, int x, int y,
 			band[col++] = bg;
 		}
 
-		/* The destination x below is mirrored to cancel the panel's
-		 * 180 degree rotation, but display_write() emits the band in
-		 * forward order -- so without reversing the band every glyph
-		 * arrives horizontally flipped inside its own box while the
-		 * text still runs left to right (observed on hardware).
-		 * Reverse here: the 180 degree rotation then restores both
-		 * the glyph and the reading order. */
-		for (int i = 0, j = gw - 1; i < j; i++, j--) {
-			uint16_t t = band[i];
-
-			band[i] = band[j];
-			band[j] = t;
-		}
-
 		/* magnify vertically: the same row FONT_SCALE times */
 		for (int ry = 0; ry < FONT_SCALE; ry++) {
 			int gy = y + row * FONT_SCALE + ry;
-			int ax = PANEL_W - 1 - (x + gw - 1);
-			int ay = PANEL_H - 1 - gy;
 			struct display_buffer_descriptor desc = {
 				.buf_size = gw * 2,
 				.width = gw,
@@ -202,10 +188,11 @@ static int draw_glyph(const struct device *disp, char c, int x, int y,
 			};
 			int err;
 
-			if (gy < 0 || gy >= PANEL_H || ax < 0 || ax + gw > PANEL_W) {
+			if (gy < 0 || gy >= PANEL_H ||
+			    x < 0 || x + gw > PANEL_W) {
 				continue;
 			}
-			err = display_write(disp, ax, ay, &desc, band);
+			err = display_write(disp, x, gy, &desc, band);
 			if (err) {
 				return err;
 			}
@@ -231,12 +218,10 @@ static int draw_text(const struct device *disp, const char *str, int x, int y,
 
 /* Fill a rectangle with a solid colour.
  *
- * Coordinates are mirrored exactly like draw_glyph() does, because the
- * panel presents frames rotated 180 degrees and the alternative -- text
- * mirrored in code but rectangles not -- put every bar, background and
- * marker 180 degrees away from the text it belongs to. Keeping the
- * mirroring in one place (here) means callers always pass visual
- * coordinates: y=0 is the top of the picture as a human sees it. */
+ * No coordinate trickery anywhere in this file: the panel presents what
+ * we send it, possibly rotated, and the rotation is handled mechanically
+ * by mounting the display. Callers use plain visual coordinates with y=0
+ * at the top. */
 static int fill_rect(const struct device *disp, int x, int y, int w, int h,
 		     uint16_t color)
 {
@@ -247,17 +232,15 @@ static int fill_rect(const struct device *disp, int x, int y, int w, int h,
 			.height = 1,
 			.pitch = w,
 		};
-		int ax = PANEL_W - 1 - (x + w - 1);
-		int ay = PANEL_H - 1 - (y + row);
 		int err;
 
-		if (ax < 0 || ax + w > PANEL_W || ay < 0 || ay >= PANEL_H) {
+		if (x < 0 || x + w > PANEL_W || y + row < 0 || y + row >= PANEL_H) {
 			continue;
 		}
 		for (int i = 0; i < w; i++) {
 			band[i] = color;
 		}
-		err = display_write(disp, ax, ay, &desc, band);
+		err = display_write(disp, x, y + row, &desc, band);
 		if (err) {
 			return err;
 		}
@@ -421,53 +404,58 @@ static void display_demo(void)
 		LOG_ERR("clear: %d", err);
 	}
 
-	/* Header: what this thing is. */
-	err = draw_text(disp, "ESP32-C6", 20, 16, white, black);
-
 	for (int shown = 0;; shown++) {
 		wifi_refresh_rssi();
 		wifi_get_status(&st);
 
-		/* SSID line */
-		err = fill_rect(disp, 20, 60, 200, 24, black);
+		/* Layout, top to bottom, in plain visual coordinates:
+		 *   y  40  SSID
+		 *   y  90  signal bars + dBm
+		 *   y 140  channel
+		 *   y 200  blink marker (proves the screen refreshes)
+		 */
+		err = fill_rect(disp, 0, 24, PANEL_W, 40, black);
 		if (st.state == APP_WIFI_NO_CREDENTIALS) {
-			err |= draw_text(disp, "no wifi config", 20, 60, grey, black);
+			err |= draw_text(disp, "no wifi cfg", 16, 34, grey, black);
 		} else if (st.ssid[0] != '\0') {
-			err |= draw_text(disp, st.ssid, 20, 60, white, black);
+			err |= draw_text(disp, st.ssid, 16, 34, white, black);
 		} else {
-			err |= draw_text(disp, "joining...", 20, 60, grey, black);
+			err |= draw_text(disp, "joining...", 16, 34, grey, black);
 		}
 
-		/* Signal bars plus the number, the readable part of the
-		 * readout: a bar count alone cannot distinguish -51 from
-		 * -45 dBm, which is what "is the link healthy" needs. */
+		/* Signal bars plus the number: a bar count alone cannot
+		 * distinguish -51 from -45 dBm, which is exactly the
+		 * difference that matters when judging link health. */
 		if (st.connected) {
-			int bars = rssi_bars(st.rssi);
-
-			err |= draw_signal_bars(disp, 20, 96, bars, white, grey);
+			err |= draw_signal_bars(disp, 16, 84, rssi_bars(st.rssi),
+						white, grey);
 			itoa_dec(st.rssi, dbm, sizeof(dbm));
-			err |= draw_text(disp, dbm, 76, 100, white, black);
-			err |= draw_text(disp, "dBm", 76 + (int)strlen(dbm) * GLYPH_ADV,
-					 100, white, black);
+			err |= draw_text(disp, dbm, 72, 88, white, black);
+			err |= draw_text(disp, "dBm",
+					 72 + (int)strlen(dbm) * GLYPH_ADV,
+					 88, white, black);
 		} else {
-			err |= draw_signal_bars(disp, 20, 96, 0, white, grey);
-			err |= draw_text(disp, "--", 76, 100, grey, black);
-			err |= draw_text(disp, "dBm", 76 + 2 * GLYPH_ADV, 100, grey, black);
+			err |= draw_signal_bars(disp, 16, 84, 0, white, grey);
+			err |= draw_text(disp, "--", 72, 88, grey, black);
+			err |= draw_text(disp, "dBm", 72 + 2 * GLYPH_ADV, 88,
+					 grey, black);
 		}
 
-		/* Channel, then a marker that alternates so a still image
-		 * proves the screen is being refreshed rather than frozen. */
 		if (st.connected) {
 			char ch[8];
 
 			ch[0] = 'c';
 			ch[1] = 'h';
 			itoa_dec((int)st.channel, &ch[2], sizeof(ch) - 2);
-			err |= fill_rect(disp, 20, 150, 200, 24, black);
-			err |= draw_text(disp, ch, 20, 150, white, black);
+			err = fill_rect(disp, 16, 136, 200, 28, black);
+			err |= draw_text(disp, ch, 16, 140, white, black);
 		}
-		err |= fill_rect(disp, 200, 200, 24, 24,
+
+		/* bottom-right marker, alternating so a still image proves
+		 * the frame is being redrawn rather than stuck */
+		err |= fill_rect(disp, PANEL_W - 40, PANEL_H - 40, 24, 24,
 				 (shown & 1) ? white : black);
+
 		if (err) {
 			LOG_ERR("status frame: %d", err);
 		}
