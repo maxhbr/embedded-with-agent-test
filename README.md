@@ -239,6 +239,29 @@ watcher logs the flash, you can always tell which configuration is on
 the device: the debug build produces a different `zephyr.bin` hash and
 no console output.
 
+## Display status: working
+
+The 1.3" 240x240 ST7789V (DIYmore/Waveshare ESP32-C6-LCD-1.3) renders
+correctly: full-panel coverage, correct colours, no artifacts. Getting
+there needed four fixes, each of which produced a distinct symptom, so
+they are worth knowing before touching the panel code again:
+
+| symptom | cause |
+|---|---|
+| nothing at all, init "succeeds" | `reset-gpios` was `GPIO_ACTIVE_HIGH`; the driver leaves reset at logical 0, holding the panel in reset. Must be `GPIO_ACTIVE_LOW`. |
+| still nothing after that | the backlight pin was configured but never driven; `gpio_pin_configure_dt()` does not set the level. |
+| noise / garbage | cfb is 1bpp while this driver reads RGB565, so the driver walked ~108 KB past a 7 KB buffer. `CONFIG_ASSERT=n` hid the driver's own guard. |
+| (found along the way) | the app exits early if `cfb_framebuffer_init()` fails, and it fails with `-ENOMEM` when `CONFIG_HEAP_MEM_POOL_SIZE=0`. |
+
+The app now writes RGB565 bands with `display_write()` directly — no
+cfb, because cfb and this driver cannot agree on a pixel format. A full
+frame buffer would be 115 KB, so frames are pushed in bands/rows.
+
+The boot sequence ends in a static four-quadrant test pattern
+(top-left red, top-right green, bottom-left blue, bottom-right white)
+rather than a colour cycle: a still frame is measurable from a webcam
+snapshot and pins down orientation, coverage and channel order at once.
+
 ## Watching the panel: webcam frames
 
 The driver can report success while the panel stays dark, so the

@@ -31,33 +31,44 @@ LOG_MODULE_REGISTER(main, CONFIG_LOG_DEFAULT_LEVEL);
 /* one band buffer, reused for every band */
 static uint16_t band[BAND_PIXELS];
 
-static void fill_band(uint16_t color)
+/* Fill a rectangle with a solid colour, band by band. */
+static int fill_rect(const struct device *disp, int x, int y, int w, int h,
+		     uint16_t color)
 {
-	for (int i = 0; i < BAND_PIXELS; i++) {
-		band[i] = color;
-	}
-}
+	for (int row = 0; row < h; row++) {
+		struct display_buffer_descriptor desc = {
+			.buf_size = w * 2,
+			.width = w,
+			.height = 1,
+			.pitch = w,
+		};
+		int err;
 
-/* Push solid bands covering the whole panel in `color`. */
-static int fill_screen(const struct device *disp, uint16_t color)
-{
-	struct display_buffer_descriptor desc = {
-		.buf_size = sizeof(band),
-		.width = PANEL_W,
-		.height = BAND_ROWS,
-		.pitch = PANEL_W,
-	};
-
-	fill_band(color);
-
-	for (int y = 0; y < PANEL_H; y += BAND_ROWS) {
-		int err = display_write(disp, 0, y, &desc, band);
-
+		for (int i = 0; i < w; i++) {
+			band[i] = color;
+		}
+		err = display_write(disp, x, y + row, &desc, band);
 		if (err) {
 			return err;
 		}
 	}
 	return 0;
+}
+
+/* Four quadrants: R, G / B, W. Static and unambiguous. */
+static int draw_test_pattern(const struct device *disp)
+{
+	const int hw = PANEL_W / 2;
+	const int hh = PANEL_H / 2;
+	int err;
+
+	err = fill_rect(disp, 0, 0, hw, hh, RGB565(0xFF, 0x00, 0x00));
+	if (err) return err;
+	err = fill_rect(disp, hw, 0, hw, hh, RGB565(0x00, 0xFF, 0x00));
+	if (err) return err;
+	err = fill_rect(disp, 0, hh, hw, hh, RGB565(0x00, 0x00, 0xFF));
+	if (err) return err;
+	return fill_rect(disp, hw, hh, hw, hh, RGB565(0xFF, 0xFF, 0xFF));
 }
 
 static void display_demo(void)
@@ -100,24 +111,18 @@ static void display_demo(void)
 		LOG_WRN("backlight gpio not ready");
 	}
 
-	/* 1: red, to prove the data path with an unmistakable colour */
-	err = fill_screen(disp, RGB565(0xFF, 0x00, 0x00));
-	LOG_INF("red frame: %d", err);
-	k_msleep(2000);
-
-	/* 2: green */
-	err = fill_screen(disp, RGB565(0x00, 0xFF, 0x00));
-	LOG_INF("green frame: %d", err);
-	k_msleep(2000);
-
-	/* 3: blue */
-	err = fill_screen(disp, RGB565(0x00, 0x00, 0xFF));
-	LOG_INF("blue frame: %d", err);
-	k_msleep(2000);
-
-	/* 4: white, then a black marker square so orientation is visible */
-	err = fill_screen(disp, RGB565(0xFF, 0xFF, 0xFF));
-	LOG_INF("white frame: %d", err);
+	/* A fixed, measurable test pattern instead of a colour cycle.
+	 * Colour-cycling is ambiguous from a snapshot (you cannot tell a
+	 * 2 s window from a channel swap), whereas quadrants answer
+	 * three questions in one static frame:
+	 *   top-left red, top-right green  -> channel order and no swap
+	 *   bottom-left blue                -> blue reaches the right place
+	 *   bottom-right white              -> white level and full coverage
+	 * Reading the four quadrant means off a webcam snapshot then
+	 * verifies coverage and colour order without watching the boot.
+	 */
+	err = draw_test_pattern(disp);
+	LOG_INF("test pattern: %d", err);
 
 	LOG_INF("display demo done");
 }
