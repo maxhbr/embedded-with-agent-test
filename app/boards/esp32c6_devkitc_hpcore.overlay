@@ -71,13 +71,7 @@
 			gctrl = <0x35>;
 			vrhs = <0x12>;
 			vdvs = <0x20>;
-			/*
-			 * MADCTL. Measured from a webcam still of the
-			 * quadrant pattern: the image arrived rotated 180
-			 * degrees (MY|MX) and with red and blue swapped
-			 * (BGR bit 0x08). 0xC0 = MY|MX, 0xC8 adds BGR.
-			 */
-			mdac = <0xC8>;
+			mdac = <0x00>;
 			gamma = <0x01>;
 			colmod = <0x55>;
 			lcm = <0x2c>;
