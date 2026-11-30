@@ -229,7 +229,14 @@ static int draw_text(const struct device *disp, const char *str, int x, int y,
 	return 0;
 }
 
-/* Fill a rectangle with a solid colour, band by band. */
+/* Fill a rectangle with a solid colour.
+ *
+ * Coordinates are mirrored exactly like draw_glyph() does, because the
+ * panel presents frames rotated 180 degrees and the alternative -- text
+ * mirrored in code but rectangles not -- put every bar, background and
+ * marker 180 degrees away from the text it belongs to. Keeping the
+ * mirroring in one place (here) means callers always pass visual
+ * coordinates: y=0 is the top of the picture as a human sees it. */
 static int fill_rect(const struct device *disp, int x, int y, int w, int h,
 		     uint16_t color)
 {
@@ -240,12 +247,17 @@ static int fill_rect(const struct device *disp, int x, int y, int w, int h,
 			.height = 1,
 			.pitch = w,
 		};
+		int ax = PANEL_W - 1 - (x + w - 1);
+		int ay = PANEL_H - 1 - (y + row);
 		int err;
 
+		if (ax < 0 || ax + w > PANEL_W || ay < 0 || ay >= PANEL_H) {
+			continue;
+		}
 		for (int i = 0; i < w; i++) {
 			band[i] = color;
 		}
-		err = display_write(disp, x, y + row, &desc, band);
+		err = display_write(disp, ax, ay, &desc, band);
 		if (err) {
 			return err;
 		}
