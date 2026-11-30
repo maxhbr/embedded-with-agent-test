@@ -166,6 +166,20 @@ static int draw_glyph(const struct device *disp, char c, int x, int y,
 			band[col++] = bg;
 		}
 
+		/* The destination x below is mirrored to cancel the panel's
+		 * 180 degree rotation, but display_write() emits the band in
+		 * forward order -- so without reversing the band every glyph
+		 * arrives horizontally flipped inside its own box while the
+		 * text still runs left to right (observed on hardware).
+		 * Reverse here: the 180 degree rotation then restores both
+		 * the glyph and the reading order. */
+		for (int i = 0, j = gw - 1; i < j; i++, j--) {
+			uint16_t t = band[i];
+
+			band[i] = band[j];
+			band[j] = t;
+		}
+
 		/* magnify vertically: the same row FONT_SCALE times */
 		for (int ry = 0; ry < FONT_SCALE; ry++) {
 			int gy = y + row * FONT_SCALE + ry;
