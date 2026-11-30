@@ -45,6 +45,16 @@
 #   scripts/recordWebcamToJpg.sh --width 1280 --height 720
 #   scripts/recordWebcamToJpg.sh --focus near   # closest focus (default)
 #   scripts/recordWebcamToJpg.sh --focus 0      # same on most BRIOs
+#   scripts/recordWebcamToJpg.sh --crop 120 200 60 180
+#
+# --crop A B C D crops A px from the top, B px from the right, C px from
+# the bottom and D px from the left (clockwise, like measuring a bezel).
+# The LCD rarely fills the sensor frame — the raw shot is mostly desk,
+# cable and bezel, so the tooling reading shot.jpg has to find the panel
+# in the picture before it can judge what the panel shows. A fixed crop
+# reframes every frame so the display is the whole picture, which makes
+# downstream reading simpler. Cropping happens after capture, before
+# the JPEG is written; --width/--height still select the sensor format.
 #
 # Output (all inside the repo so the sandbox can read it):
 #   __webcam/shot.jpg          newest frame, replaced atomically
@@ -54,13 +64,14 @@
 #   __webcam/focus             "<node> <ctrl> <value|auto>" last applied
 #   __webcam/focus.log         v4l2-ctl problems (focus is best-effort)
 #   __webcam/frames/<ts>.jpg   rolling archive (FPS_KEEP newest)
-#   __webcam/capture.log       ffmpeg stderr for the newest attempt
+#   __webcam/capture.log       ffmpeg stderr, one section per node tried
 #
 # Env: WEBCAM_VIDPID (default 046d:085e), WIDTH, HEIGHT, INTERVAL,
 #      FPS_KEEP (archive depth, default 10), QUALITY (mjpeg q, default 3),
 #      FOCUS (near|far|auto|off|<N>), FOCUS_REFRESH (frames between
 #      re-asserts, default 30, 0 = only on node change), FOCUS_CTRL
-#      (default focus_absolute), REPO_ROOT (default: the checkout this
+#      (default focus_absolute), CROP ("TOP RIGHT BOTTOM LEFT" in px,
+#      empty = no crop), REPO_ROOT (default: the checkout this
 #      script lives in, or the exported one when built as a nix app)
 set -uo pipefail
 
@@ -105,6 +116,7 @@ QUALITY=${QUALITY:-3}
 FOCUS=${FOCUS:-near}
 FOCUS_REFRESH=${FOCUS_REFRESH:-30}
 FOCUS_CTRL=${FOCUS_CTRL:-focus_absolute}
+CROP_TOP=0 CROP_RIGHT=0 CROP_BOTTOM=0 CROP_LEFT=0
 
 OUT_DIR=__webcam
 SHOT="$OUT_DIR/shot.jpg"
@@ -120,9 +132,42 @@ while (( $# )); do
 		--height)   HEIGHT="${2:?--height needs a value}"; shift 2 ;;
 		--device)   VIDPID="${2:?--device needs VID:PID}"; shift 2 ;;
 		--focus)    FOCUS="${2:?--focus needs a value}"; shift 2 ;;
+		--crop)
+			[[ $# -ge 5 ]] ||
+				{ echo "recordWebcamToJpg: --crop needs four values: TOP RIGHT BOTTOM LEFT" >&2; exit 2; }
+			CROP_TOP="$2"; CROP_RIGHT="$3"; CROP_BOTTOM="$4"; CROP_LEFT="$5"
+			shift 5 ;;
 		*) echo "recordWebcamToJpg: unknown argument: $1" >&2; exit 2 ;;
 	esac
 done
+
+# env form of --crop, for callers that configure everything through the
+# environment the way WIDTH/HEIGHT work: one string, four numbers
+if [[ -n "${CROP:-}" ]]; then
+	read -r CROP_TOP CROP_RIGHT CROP_BOTTOM CROP_LEFT _ <<<"$CROP" || true
+fi
+for _v in "$CROP_TOP" "$CROP_RIGHT" "$CROP_BOTTOM" "$CROP_LEFT"; do
+	[[ "$_v" =~ ^[0-9]+$ ]] ||
+		{ echo "recordWebcamToJpg: crop values must be non-negative integers (got '$_v')" >&2; exit 2; }
+done
+if (( CROP_TOP + CROP_BOTTOM >= HEIGHT )); then
+	echo "recordWebcamToJpg: crop removes the whole frame (top+bottom $(( CROP_TOP + CROP_BOTTOM )) >= height $HEIGHT)" >&2
+	exit 2
+fi
+if (( CROP_LEFT + CROP_RIGHT >= WIDTH )); then
+	echo "recordWebcamToJpg: crop removes the whole frame (left+right $(( CROP_LEFT + CROP_RIGHT )) >= width $WIDTH)" >&2
+	exit 2
+fi
+
+# ffmpeg args for the crop; empty when --crop was not given, so the
+# un-cropped command line is unchanged
+FILTER_ARGS=()
+if (( CROP_TOP || CROP_RIGHT || CROP_BOTTOM || CROP_LEFT )); then
+	# crop wants w:h:x:y — colon-separated. The WxH shorthand is NOT
+	# accepted here (ffmpeg 9: "Invalid chars 'x900' at the end of
+	# expression '1540x900'"). Verified against a real frame.
+	FILTER_ARGS=(-vf "crop=$(( WIDTH - CROP_LEFT - CROP_RIGHT )):$(( HEIGHT - CROP_TOP - CROP_BOTTOM )):$CROP_LEFT:$CROP_TOP")
+fi
 
 case "$FOCUS" in
 	near|far|auto|off) ;;
@@ -294,6 +339,10 @@ capture_once() {
 		return 1
 	fi
 
+	# one section per node attempt: the BRIO's metadata node always
+	# fails with "Inappropriate ioctl", and an overwrite-per-attempt
+	# log would let that mask the real error from the capture node
+	: >"$OUT_DIR/capture.log"
 	for node in $nodes; do
 		# pin the lens before the device is opened: focus is applied
 		# once per node, then re-asserted every FOCUS_REFRESH frames
@@ -308,12 +357,14 @@ capture_once() {
 		fi
 
 		out="$OUT_DIR/.shot.$$.jpg"
+		printf '=== /dev/%s ===\n' "$node" >>"$OUT_DIR/capture.log"
 		# -frames:v 1 with single-image mjpeg output; -y overwrites
 		"$FFMPEG" -hide_banner -loglevel error -y \
 			-f v4l2 -video_size "${WIDTH}x${HEIGHT}" \
 			-i "/dev/$node" \
+			"${FILTER_ARGS[@]}" \
 			-frames:v 1 -q:v "$QUALITY" \
-			"$out" >"$OUT_DIR/capture.log" 2>&1
+			"$out" >>"$OUT_DIR/capture.log" 2>&1
 		rc=$?
 		if (( rc == 0 )) && [[ -s "$out" ]]; then
 			mv -f "$out" "$SHOT"
