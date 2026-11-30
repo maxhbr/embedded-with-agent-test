@@ -292,6 +292,29 @@ watcher logs the flash, you can always tell which configuration is on
 the device: the debug build produces a different `zephyr.bin` hash and
 no console output.
 
+## WiFi and the signal readout
+
+The board joins the network from `.env` and shows the link quality on
+the panel: SSID, a four-bar strength meter, the RSSI in dBm, the channel
+and a blinking marker that proves the screen is refreshing.
+
+Enabling the ESP32-C6 radio needs the Espressif binary blobs, which live
+in `modules/hal/espressif/zephyr/blobs`. `west blobs fetch` fails in
+this sandbox (`unknown fetcher for scheme "https"`), so:
+
+```bash
+scripts/fetch-wifi-blobs.sh            # all series, sha256-verified
+scripts/fetch-wifi-blobs.sh esp32c6    # just this one
+```
+
+The script reads the blob list and hashes straight from the HAL module's
+`module.yml`, so it stays correct if upstream adds or bumps a blob.
+
+RSSI bar thresholds: 4 bars at -50 dBm or better, 3 at -60, 2 at -70,
+1 at -80, none below. The dBm number is shown alongside the bars
+because a bar count cannot distinguish -51 from -45, which is exactly
+the difference that matters when judging link health.
+
 ## WiFi credentials
 
 `cp .env.template .env` and fill it in. `.env` is git-ignored, and so is
