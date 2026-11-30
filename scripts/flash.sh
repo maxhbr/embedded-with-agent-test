@@ -19,6 +19,11 @@
 #   scripts/flash.sh               # flash + hard-reset, then console hint
 #   scripts/flash.sh --erase       # erase the whole flash first
 #   ESPTOOL_PORT=/dev/ttyACM1 scripts/flash.sh
+#
+# Exit status is esptool's. Do not test for /dev/ttyACM* after flashing:
+# the board reboots and the USB-Serial-JTAG unit re-enumerates, so the
+# node is briefly absent and such a check reports failure on a good
+# flash. The pre-flight check above only avoids a pointless esptool run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -52,10 +57,22 @@ if [[ ${#ERASE[@]} -gt 0 ]]; then
 fi
 
 echo "==> flashing $BIN to $PORT"
-exec esptool --port "$PORT" --chip esp32c6 --baud "$BAUD" \
+esptool --port "$PORT" --chip esp32c6 --baud "$BAUD" \
   --after hard-reset \
   write-flash -u \
   --flash-mode dio --flash-freq 80m --flash-size 4MB \
   0x0 "$BIN"
+rc=$?
+# The board has already rebooted by now and the USB-Serial-JTAG unit
+# re-enumerates, so /dev/ttyACM* can be absent for a moment. That is
+# expected after a successful flash and must not turn success into
+# failure (it did: a post-flash `ls /dev/ttyACM*` guard raced the
+# re-enumeration and the watcher recorded flash-failed on a good write).
+if (( rc != 0 )); then
+  echo "error: esptool failed (rc=$rc)" >&2
+  exit "$rc"
+fi
 
-echo "==> done; serial console: tio $PORT"
+echo "==> flash ok; device re-enumerates during reset"
+echo "==> serial console appears as: tio $PORT"
+exit 0

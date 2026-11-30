@@ -268,6 +268,8 @@ next_index() {
 		n=${d##*/}
 		n=${n%%-*}
 		[[ $n =~ ^[0-9]+$ ]] || continue
+		# Strip leading zeros: ((...)) treats 008 as invalid octal.
+		n=$((10#$n))
 		(( n > max )) && max=$n
 	done
 	echo $(( max + 1 ))
@@ -296,6 +298,14 @@ deploy() {
 	local hash=$1 idx start end rc
 	idx=$(next_index)
 	RUN_DIR="$LOG_ROOT/$(printf '%03d' "$idx")-$hash"
+	# A retry of the SAME artifact must not land in the previous run's
+	# directory (they used to collide, mixing two attempts' logs and
+	# markers). Suffix with a counter when the name is already taken.
+	local base="$RUN_DIR" n=2
+	while [[ -e "$RUN_DIR" ]]; do
+		RUN_DIR="${base}.${n}"
+		(( n++ ))
+	done
 	mkdir -p "$RUN_DIR" || return 1
 
 	ln -sfn "$(basename "$RUN_DIR")" "$LOG_ROOT/latest"

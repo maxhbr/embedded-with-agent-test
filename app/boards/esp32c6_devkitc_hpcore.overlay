@@ -46,7 +46,16 @@
 		compatible = "zephyr,mipi-dbi-spi";
 		spi-dev = <&spi2>;
 		dc-gpios = <&gpio0 15 GPIO_ACTIVE_HIGH>;
-		reset-gpios = <&gpio0 21 GPIO_ACTIVE_HIGH>;
+		/*
+		 * ACTIVE_LOW: the binding says "set high to reset", the mipi
+		 * spi driver asserts reset (logical 1), sleeps, then releases
+		 * (logical 0) and leaves it THERE. An ST7789 RESX is
+		 * active-low, so the resting level must be physical HIGH:
+		 * logical 0 must mean high, which is what ACTIVE_LOW gives.
+		 * With ACTIVE_HIGH the panel is held in reset for the whole
+		 * run -- display init "succeeds" and nothing ever appears.
+		 */
+		reset-gpios = <&gpio0 21 GPIO_ACTIVE_LOW>;
 		write-only;
 		#address-cells = <1>;
 		#size-cells = <0>;
