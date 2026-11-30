@@ -71,7 +71,16 @@
 			gctrl = <0x35>;
 			vrhs = <0x12>;
 			vdvs = <0x20>;
-			mdac = <0x00>;
+			/*
+			 * MADCTL: 0x08 only sets the BGR colour-order bit;
+			 * MY/MX/MV stay 0, so the scan direction and the
+			 * address window the driver computes agree and the
+			 * image keeps its geometry. Red rendered as blue at
+			 * 0x00, so flip the colour order alone -- one
+			 * variable at a time, because combining this with a
+			 * rotation is what produced the displaced slice.
+			 */
+			mdac = <0x08>;
 			gamma = <0x01>;
 			colmod = <0x55>;
 			lcm = <0x2c>;
