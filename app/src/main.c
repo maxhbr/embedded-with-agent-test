@@ -121,6 +121,16 @@ static void display_demo(void)
 	 * Reading the four quadrant means off a webcam snapshot then
 	 * verifies coverage and colour order without watching the boot.
 	 */
+	/* Stage A: exactly ONE coloured square, everything else black.
+	 * With four quadrants a single-quadrant shift is invisible without
+	 * measuring; one marker makes any offset immediately obvious and
+	 * quantifies it in a single snapshot. */
+	err = fill_rect(disp, 0, 0, PANEL_W, PANEL_H, RGB565(0, 0, 0));
+	if (err) LOG_ERR("clear: %d", err);
+	err = fill_rect(disp, 0, 0, PANEL_W / 4, PANEL_H / 4, RGB565(0xFF, 0, 0));
+	LOG_INF("marker frame (expect red square top-left): %d", err);
+	k_msleep(4000);
+
 	err = draw_test_pattern(disp);
 	LOG_INF("test pattern: %d", err);
 
