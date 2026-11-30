@@ -296,16 +296,22 @@ static void display_demo(void)
 	 * Reading the four quadrant means off a webcam snapshot then
 	 * verifies coverage and colour order without watching the boot.
 	 */
-	/* Black background, then white text. Coordinates are mirrored in
-	 * draw_glyph, so 'y' here means the visual top of the text even
-	 * though the panel is rotated. */
-	err = fill_rect(disp, 0, 0, PANEL_W, PANEL_H, RGB565(0, 0, 0));
+	/* Quadrants first, briefly: they prove coverage and colour order
+	 * in a single glance, and are what a snapshot can be measured
+	 * against. */
+	err = draw_test_pattern(disp);
+	LOG_INF("test pattern: %d", err);
+	k_msleep(3000);
+
+	/* Then the text screen, which stays up for the rest of the run so
+	 * the panel is not left showing a diagnostic pattern. */
+	const uint16_t white = RGB565(0xFF, 0xFF, 0xFF);
+	const uint16_t black = RGB565(0, 0, 0);
+
+	err = fill_rect(disp, 0, 0, PANEL_W, PANEL_H, black);
 	if (err) {
 		LOG_ERR("clear: %d", err);
 	}
-
-	const uint16_t white = RGB565(0xFF, 0xFF, 0xFF);
-	const uint16_t black = RGB565(0, 0, 0);
 
 	err = draw_text(disp, "ESP32-C6", 24, 40, white, black);
 	if (err) {
@@ -323,11 +329,7 @@ static void display_demo(void)
 	err = fill_rect(disp, 24, 180, 40, 20, RGB565(0xFF, 0, 0));
 	err |= fill_rect(disp, 72, 180, 40, 20, RGB565(0, 0xFF, 0));
 	err |= fill_rect(disp, 120, 180, 40, 20, RGB565(0, 0, 0xFF));
-	LOG_INF("text frame: %d", err);
-
-	k_msleep(4000);
-	err = draw_test_pattern(disp);
-	LOG_INF("test pattern: %d", err);
+	LOG_INF("text frame (stays): %d", err);
 
 	LOG_INF("display demo done");
 }
