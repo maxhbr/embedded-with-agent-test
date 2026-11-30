@@ -18,24 +18,75 @@
 # (metadata, and often two video nodes); the script picks the first
 # that actually produces frames.
 #
+# Focus: the BRIO autofocuses, and autofocus is exactly what makes a
+# snapshot of a 1.3" panel unreadable — it hunts, and it locks onto
+# whatever has contrast (the cable, the desk). So every capture pins the
+# lens through v4l2-ctl before reading frames:
+#
+#   --focus near   default. The closest the lens goes, i.e. the minimum
+#                  of the focus_absolute range. Right for a board a few
+#                  centimetres in front of the camera.
+#   --focus far    the maximum of the range (towards infinity).
+#   --focus <N>    an explicit control value. The range is per device
+#                  and per node; read it with
+#                  `nix run .#v4l2-ctl -- -d /dev/videoN --list-ctrls`.
+#   --focus auto   leave continuous autofocus on (old behaviour).
+#   --focus off    do not touch focus at all.
+#
+# Continuous autofocus is switched off before the absolute value is
+# set: while it is on, the driver ignores focus_absolute (autofocus is
+# its master control). The value is re-asserted every FOCUS_REFRESH
+# frames, because the UVC restore path can move the lens back.
+#
 # Usage:
 #   scripts/recordWebcamToJpg.sh                # loop forever, 1 fps
 #   scripts/recordWebcamToJpg.sh --once         # single frame
 #   scripts/recordWebcamToJpg.sh --interval 0.5 # faster
 #   scripts/recordWebcamToJpg.sh --width 1280 --height 720
+#   scripts/recordWebcamToJpg.sh --focus near   # closest focus (default)
+#   scripts/recordWebcamToJpg.sh --focus 0      # same on most BRIOs
 #
 # Output (all inside the repo so the sandbox can read it):
 #   __webcam/shot.jpg          newest frame, replaced atomically
 #   __webcam/shot.jpg.tmp      in-flight frame (never read this)
 #   __webcam/latest.txt        timestamp of the newest successful frame
 #   __webcam/state             ok | no-device | capture-failed | stopped
+#   __webcam/focus             "<node> <ctrl> <value|auto>" last applied
+#   __webcam/focus.log         v4l2-ctl problems (focus is best-effort)
 #   __webcam/frames/<ts>.jpg   rolling archive (FPS_KEEP newest)
 #   __webcam/capture.log       ffmpeg stderr for the newest attempt
 #
 # Env: WEBCAM_VIDPID (default 046d:085e), WIDTH, HEIGHT, INTERVAL,
-#      FPS_KEEP (archive depth, default 10), QUALITY (mjpeg q, default 3)
+#      FPS_KEEP (archive depth, default 10), QUALITY (mjpeg q, default 3),
+#      FOCUS (near|far|auto|off|<N>), FOCUS_REFRESH (frames between
+#      re-asserts, default 30, 0 = only on node change), FOCUS_CTRL
+#      (default focus_absolute), REPO_ROOT (default: the checkout this
+#      script lives in, or the exported one when built as a nix app)
 set -uo pipefail
-cd "$(dirname "$0")/.." || exit 1
+
+# The repo, not the script's own directory: as a nix app the script runs
+# from a store path, so fall back to $PWD (nix run keeps the caller's
+# working directory).
+#
+# --help only prints the doc block, so it is answered before that guard.
+case "${1:-}" in
+	-h|--help)
+		awk '/^#!/ { buf = "" } { buf = buf $0 "\n" } END { printf "%s", buf }' "$0" |
+			sed '/^#!/d; s/^# \{0,1\}//' | sed '/^set /,$d'
+		exit 0
+		;;
+esac
+
+REPO_ROOT=${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)}
+if [[ ! -d "$REPO_ROOT/app" ]]; then
+	if [[ -d "$PWD/app" ]]; then
+		REPO_ROOT=$PWD
+	else
+		echo "recordWebcamToJpg: run this from the checkout, or set REPO_ROOT" >&2
+		exit 2
+	fi
+fi
+cd "$REPO_ROOT" || exit 1
 
 VIDPID=${WEBCAM_VIDPID:-046d:085e}
 WIDTH=${WIDTH:-1920}
@@ -43,10 +94,14 @@ HEIGHT=${HEIGHT:-1080}
 INTERVAL=${INTERVAL:-1}
 FPS_KEEP=${FPS_KEEP:-10}
 QUALITY=${QUALITY:-3}
+FOCUS=${FOCUS:-near}
+FOCUS_REFRESH=${FOCUS_REFRESH:-30}
+FOCUS_CTRL=${FOCUS_CTRL:-focus_absolute}
 
 OUT_DIR=__webcam
 SHOT="$OUT_DIR/shot.jpg"
 ARCHIVE="$OUT_DIR/frames"
+FOCUS_LOG="$OUT_DIR/focus.log"
 
 ONCE=0
 while (( $# )); do
@@ -56,10 +111,17 @@ while (( $# )); do
 		--width)    WIDTH="${2:?--width needs a value}"; shift 2 ;;
 		--height)   HEIGHT="${2:?--height needs a value}"; shift 2 ;;
 		--device)   VIDPID="${2:?--device needs VID:PID}"; shift 2 ;;
-		-h|--help)  sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		--focus)    FOCUS="${2:?--focus needs a value}"; shift 2 ;;
 		*) echo "recordWebcamToJpg: unknown argument: $1" >&2; exit 2 ;;
 	esac
 done
+
+case "$FOCUS" in
+	near|far|auto|off) ;;
+	"") echo "recordWebcamToJpg: --focus needs near|far|auto|off|<value>" >&2; exit 2 ;;
+	*) [[ "$FOCUS" =~ ^-?[0-9]+$ ]] ||
+		{ echo "recordWebcamToJpg: --focus accepts near|far|auto|off|<integer>" >&2; exit 2; } ;;
+esac
 
 mkdir -p "$ARCHIVE" || exit 1
 
@@ -67,18 +129,36 @@ set_state() {
 	printf '%s\n' "$1" >"$OUT_DIR/.state.$$" && mv -f "$OUT_DIR/.state.$$" "$OUT_DIR/state"
 }
 
-# ffmpeg: on PATH, else from the nix store (the host profile may not
-# carry it even though the store does)
-FFMPEG=$(command -v ffmpeg 2>/dev/null)
-if [[ -z "$FFMPEG" ]]; then
-	for cand in /nix/store/*-ffmpeg-*-bin/bin/ffmpeg /nix/store/*-ffmpeg-headless-*/bin/ffmpeg; do
-		[[ -x "$cand" ]] && { FFMPEG=$cand; break; }
+# $1 on PATH, else one of the explicit store candidates (the host
+# profile may not carry the tool even though the store does).
+find_tool() {
+	local name=$1 cand
+	shift
+	if cand=$(command -v "$name" 2>/dev/null); then
+		printf '%s\n' "$cand"
+		return 0
+	fi
+	for cand in "$@"; do
+		[[ -x "$cand" ]] && { printf '%s\n' "$cand"; return 0; }
 	done
-fi
+	return 1
+}
+
+FFMPEG=$(find_tool ffmpeg \
+	/nix/store/*ffmpeg-headless-*/bin/ffmpeg \
+	/nix/store/*-ffmpeg-*-bin/bin/ffmpeg || true)
 if [[ -z "$FFMPEG" ]]; then
-	echo "recordWebcamToJpg: ffmpeg not found (install it, or add it to the profile)" >&2
+	echo "recordWebcamToJpg: ffmpeg not found (use 'nix run .#recordWebcamToJpg')" >&2
 	set_state capture-failed
 	exit 1
+fi
+
+# focus is best-effort: a camera without v4l2 controls, or a host
+# without v4l2-ctl, still records frames
+V4L2CTL=$(find_tool v4l2-ctl /nix/store/*-v4l-utils-*/bin/v4l2-ctl || true)
+if [[ -z "$V4L2CTL" && "$FOCUS" != off ]]; then
+	echo "recordWebcamToJpg: v4l2-ctl not found — recording without pinning focus" >&2
+	echo "  (use 'nix run .#recordWebcamToJpg', or --focus off to silence this)"
 fi
 
 # resolve the video nodes that belong to VID:PID via sysfs
@@ -102,17 +182,123 @@ find_video_nodes() {
 	done
 }
 
+focus_note() {
+	printf '%s %s\n' "$(date -Is)" "$*" >>"$FOCUS_LOG"
+}
+
+# does this node expose that control at all?
+ctrl_exists() {
+	local node=$1 ctrl=$2
+	[[ -n "$V4L2CTL" ]] || return 1
+	"$V4L2CTL" -d "/dev/$node" --list-ctrls 2>/dev/null |
+		grep -qE "^[[:space:]]*${ctrl}([[:space:]]|$)"
+}
+
+# "<min> <max>" of an integer control, from v4l2-ctl --list-ctrls
+ctrl_bounds() {
+	local node=$1 ctrl=$2 line
+	line=$("$V4L2CTL" -d "/dev/$node" --list-ctrls 2>/dev/null |
+		grep -E "^[[:space:]]*${ctrl}([[:space:]]|$)" | head -1)
+	[[ "$line" =~ min=(-?[0-9]+) ]] || return 1
+	local min=${BASH_REMATCH[1]} max
+	[[ "$line" =~ max=(-?[0-9]+) ]] || return 1
+	max=${BASH_REMATCH[1]}
+	printf '%s %s\n' "$min" "$max"
+}
+
+# UVC makes focus_absolute a slave of continuous autofocus: while the
+# master is on, writes to the slave are ignored (or rejected with
+# EINVAL). Kernels spell the master focus_automatic_continuous or
+# focus_auto, depending on the mapping, so try both.
+set_autofocus() {
+	local node=$1 on=$2 c
+	for c in focus_automatic_continuous focus_auto; do
+		ctrl_exists "$node" "$c" &&
+			"$V4L2CTL" -d "/dev/$node" --set-ctrl="$c=$on" >/dev/null 2>&1
+	done
+}
+
+# Put the lens where --focus asked on the node we are about to read.
+# Returns 1 when it could not be set; callers never treat that as fatal.
+apply_focus() {
+	local node=$1 range min max value
+	if [[ "$FOCUS" == off ]]; then
+		return 0
+	fi
+	if [[ -z "$V4L2CTL" ]]; then
+		return 1
+	fi
+	if [[ "$FOCUS" == auto ]]; then
+		set_autofocus "$node" 1
+		printf '%s auto -\n' "$node" >"$OUT_DIR/.focus.$$" &&
+			mv -f "$OUT_DIR/.focus.$$" "$OUT_DIR/focus"
+		return 0
+	fi
+	if ! ctrl_exists "$node" "$FOCUS_CTRL"; then
+		return 1
+	fi
+
+	range=$(ctrl_bounds "$node" "$FOCUS_CTRL") || range=""
+	min="" max=""
+	if [[ -n "$range" ]]; then
+		min=${range%% *}
+		max=${range##* }
+	fi
+
+	case "$FOCUS" in
+		near) value=$min ;;
+		far)  value=$max ;;
+		*)    value=$FOCUS ;;
+	esac
+	if [[ -z "$value" ]]; then
+		focus_note "/dev/$node: no usable range for $FOCUS_CTRL, focus untouched"
+		return 1
+	fi
+	# a node without readable bounds still accepts the raw value; only
+	# clamp when we know the range
+	if [[ -n "$min" && -n "$max" ]]; then
+		if (( value < min )); then
+			focus_note "/dev/$node: $FOCUS_CTRL=$value is below min, using $min"
+			value=$min
+		elif (( value > max )); then
+			focus_note "/dev/$node: $FOCUS_CTRL=$value is above max, using $max"
+			value=$max
+		fi
+	fi
+
+	set_autofocus "$node" 0
+	if ! "$V4L2CTL" -d "/dev/$node" --set-ctrl="$FOCUS_CTRL=$value" >/dev/null 2>&1; then
+		focus_note "/dev/$node: $FOCUS_CTRL=$value rejected (is autofocus stuck?)"
+		return 1
+	fi
+	printf '%s %s %s\n' "$node" "$FOCUS_CTRL" "$value" >"$OUT_DIR/.focus.$$" &&
+		mv -f "$OUT_DIR/.focus.$$" "$OUT_DIR/focus"
+	return 0
+}
+
 # grab one frame from the first node that yields a non-empty JPEG
 capture_once() {
 	local node out rc nodes
 	nodes=$(find_video_nodes)
 	if [[ -z "$nodes" ]]; then
 		set_state no-device
-		echo "$(date -Is) no video node for $VIDPID" >"$OUT_DIR/capture.log"
+		printf '%s no video node for %s\n' "$(date -Is)" "$VIDPID" >"$OUT_DIR/capture.log"
 		return 1
 	fi
 
 	for node in $nodes; do
+		# pin the lens before the device is opened: focus is applied
+		# once per node, then re-asserted every FOCUS_REFRESH frames
+		# because the driver's restore path can move it back. A failed
+		# attempt does not count, so the next capture retries.
+		if [[ "$node" != "$FOCUS_ON_NODE" ]] ||
+			{ (( FOCUS_REFRESH > 0 )) && (( FOCUS_FRAMES >= FOCUS_REFRESH )); }; then
+			if apply_focus "$node"; then
+				FOCUS_ON_NODE=$node
+				FOCUS_FRAMES=0
+			fi
+		fi
+
 		out="$OUT_DIR/.shot.$$.jpg"
 		# -frames:v 1 with single-image mjpeg output; -y overwrites
 		"$FFMPEG" -hide_banner -loglevel error -y \
@@ -125,6 +311,7 @@ capture_once() {
 			mv -f "$out" "$SHOT"
 			date -Is >"$OUT_DIR/latest.txt"
 			cp -f "$SHOT" "$ARCHIVE/$(date +%Y%m%dT%H%M%S%3N).jpg"
+			FOCUS_FRAMES=$(( FOCUS_FRAMES + 1 ))
 			set_state ok
 			return 0
 		fi
@@ -149,6 +336,9 @@ cleanup() {
 }
 trap cleanup INT TERM
 
+FOCUS_ON_NODE=""
+FOCUS_FRAMES=0
+
 set_state starting
 if (( ONCE )); then
 	capture_once && { echo "wrote $SHOT"; exit 0; }
@@ -156,7 +346,7 @@ if (( ONCE )); then
 	exit 1
 fi
 
-echo "watching $VIDPID at ${WIDTH}x${HEIGHT}, one frame every ${INTERVAL}s -> $SHOT"
+echo "watching $VIDPID at ${WIDTH}x${HEIGHT}, focus=${FOCUS}, one frame every ${INTERVAL}s -> $SHOT"
 while :; do
 	if capture_once; then
 		trim_archive

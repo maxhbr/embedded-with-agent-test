@@ -35,7 +35,8 @@ RESET_HALT=0
 CONNECT_UNDER_RESET=0
 
 usage() {
-  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+  awk '/^#!/ { buf = "" } { buf = buf $0 "\n" } END { printf "%s", buf }' "$0" |
+    sed '/^#!/d; s/^# \{0,1\}//' | sed '/^set /,$d'
   exit 1
 }
 # Manual parsing instead of getopts: the watcher passes long options
@@ -60,7 +61,7 @@ if ! command -v probe-rs >/dev/null 2>&1; then
   exit 1
 fi
 
-if [[ ! -e /dev/ttyACM* ]] && ! ls /dev/ttyACM* >/dev/null 2>&1; then
+if ! ls /dev/ttyACM* >/dev/null 2>&1; then
   echo "warning: no /dev/ttyACM* visible — is the board attached?" >&2
 fi
 

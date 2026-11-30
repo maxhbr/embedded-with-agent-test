@@ -25,7 +25,27 @@
 # node is briefly absent and such a check reports failure on a good
 # flash. The pre-flight check above only avoids a pointless esptool run.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+
+# print this script's own doc block before the repo guard: the wrapper
+# prepends its own PATH setup, so keep only the text after the last
+# shebang line and stop at the first non-comment line
+help() {
+	awk '/^#!/ { buf = "" } { buf = buf $0 "\n" } END { printf "%s", buf }' "$0" |
+		sed '/^#!/d; s/^# \{0,1\}//' | sed '/^set /,$d'
+	exit 0
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  help
+fi
+
+# as a nix app this runs from a store path: REPO_ROOT, else $PWD
+REPO_ROOT=${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)}
+if [[ ! -d "$REPO_ROOT/app" ]]; then
+  echo "flash: run this from the checkout (nix run .#flash), or set REPO_ROOT" >&2
+  exit 2
+fi
+cd "$REPO_ROOT" || exit 1
 
 if ! command -v esptool >/dev/null 2>&1; then
   echo "error: esptool not found on PATH (host-side tool)" >&2

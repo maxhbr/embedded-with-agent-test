@@ -15,7 +15,13 @@
 #   scripts/probe-check.sh
 #   scripts/probe-check.sh > probe-check.txt 2>&1
 set -uo pipefail
-cd "$(dirname "$0")/.."
+# as a nix app this runs from a store path: REPO_ROOT, else $PWD
+REPO_ROOT=${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)}
+if [[ ! -d "$REPO_ROOT/app" ]]; then
+	echo "probe-check: run this from the checkout (nix run .#probe-check), or set REPO_ROOT" >&2
+	exit 2
+fi
+cd "$REPO_ROOT" || exit 1
 CHIP=${PROBE_RS_CHIP:-esp32c6}
 
 hr() { printf '\n===== %s =====\n' "$*"; }

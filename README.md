@@ -52,11 +52,64 @@ USB-Serial-JTAG directly — that is what the scripts use.
 
 ## Scripts
 
+Everything in `scripts/` is also packaged as a flake app, so the host
+does not need any of these tools in its profile — and each app gets
+exactly the dependencies it uses (see "Flake apps" below). Inside the
+sandbox, run the scripts directly (they source `scripts/zephyr-env.sh`);
+on the host, prefer `nix run`.
+
 | script | where it runs | what it does |
 |---|---|---|
 | `scripts/gdb-server.sh` | **host** | starts `probe-rs gdb --chip esp32c6 --gdb-connection-string localhost:3333` |
 | `scripts/gdb-probe.py` | sandbox or host | safe health check: speaks a real GDB RSP handshake, detaches cleanly |
 | `scripts/gdb-server.sh -r` | host | same, plus `--reset-halt` on attach |
+
+## Flake apps
+
+`flake.nix` wraps each script into an app with its own `runtimeInputs`
+(`writeShellApplication`, so `PATH` holds exactly what that script
+calls). Nothing has to be installed on the host; run from the repo root
+so the scripts find `build/`, `__webcam/` and `__logs/`:
+
+```bash
+nix run .#recordWebcamToJpg -- --once      # default app: webcam -> __webcam/shot.jpg
+nix run .#flash                            # esptool write-flash + hard reset
+nix run .#gdb-server -- -r                 # probe-rs gdbserver on [::1]:3333
+nix run .#probe-check                      # DMI/debug-path diagnostic
+nix run .#gdb-probe                        # RSP handshake, leaves the server alive
+nix run .#device-watch -- --gdbserver      # flash-on-change supervisor
+nix run .#v4l2-ctl -- -d /dev/video2 --list-ctrls
+nix run .#build -- --debug                 # sandbox-side Zephyr build
+nix run .#fetch-zephyr-sdk                 # assemble the Zephyr SDK
+nix run .# -- --once                       # `default` is recordWebcamToJpg
+```
+
+| app | dependencies added to PATH |
+|---|---|
+| `recordWebcamToJpg` | ffmpeg-headless, v4l-utils |
+| `flash`, `device-watch` | esptool (+ probe-rs for the watcher) |
+| `gdb-server`, `probe-check` | probe-rs-tools |
+| `gdb-probe` | python3 with west/pyelftools |
+| `build` | cmake, ninja, dtc, gperf, git, python3 + west |
+| `fetch-zephyr-sdk` | curl, xz, file, patchelf |
+
+All of them also get the base userland (bash, coreutils, findutils,
+sed, grep, gawk, util-linux, procps, psmisc) and fall back to the
+caller's `PATH`, so a host tool the app does not bundle is still found.
+
+Notes:
+
+- `nix run` keeps the caller's working directory, so run it in the
+  checkout; every script accepts `REPO_ROOT=<path>` otherwise.
+- Sandbox-side `build` / `fetch-zephyr-sdk` still work without the
+  flake: `scripts/zephyr-env.sh` pins the store paths the sandbox
+  profile already has. Use the flake apps where those paths are absent.
+- `nix develop` gives one shell with all of the above plus
+  `shellcheck`, `shfmt` and `nixfmt-rfc-style`; `nix fmt` formats
+  `flake.nix`.
+- The wrappers run shellcheck at build time and skip only the findings
+these scripts trip structurally (globs as device tests, `ls` for
+human-readable listings, `source` of a computed path).
 
 ### Start the server (host, from the repo root)
 
@@ -275,6 +328,7 @@ sandbox agent reads the newest frame as a plain file:
 scripts/recordWebcamToJpg.sh                 # 1 fps into __webcam/shot.jpg
 scripts/recordWebcamToJpg.sh --once          # single frame
 scripts/recordWebcamToJpg.sh --interval 0.5 --width 1280 --height 720
+scripts/recordWebcamToJpg.sh --focus near    # closest focus (the default)
 ```
 
 ```bash
@@ -292,6 +346,42 @@ order; the script tries each node of that camera until one yields a
 frame. Resolution defaults to 1920x1080 — use the smaller default if
 the BRIO is slow to start.
 
+### Focus
+
+The BRIO autofocuses, and autofocus is exactly wrong for this job: it
+hunts between frames and locks onto whatever has contrast — the cable,
+the desk — so a 1.3" panel comes out soft. Every capture therefore
+pins the lens through `v4l2-ctl` before reading frames:
+
+| `--focus` | meaning |
+|---|---|
+| `near` | default: the minimum of the `focus_absolute` range (closest) |
+| `far` | the maximum (towards infinity) |
+| `<N>` | an explicit control value, clamped to the device range |
+| `auto` | leave continuous autofocus on (the old behaviour) |
+| `off` | do not touch focus at all |
+
+Order matters: UVC makes `focus_absolute` a slave of continuous
+autofocus, so writes are ignored (`EINVAL`) while autofocus is on. The
+script clears `focus_automatic_continuous` (or `focus_auto`) first.
+The value is re-asserted every `FOCUS_REFRESH` frames (default 30)
+because the driver's restore path can move the lens back; a failed
+attempt is retried on the next capture and logged to `__webcam/focus.log`,
+keeping focus best-effort — a camera without those controls still
+records. `__webcam/focus` records what was applied last
+(`<node> <ctrl> <value>`).
+
+Read the real range of a node before choosing a number:
+
+```bash
+nix run .#v4l2-ctl -- -d /dev/video2 --list-ctrls
+v4l2-ctl -d /dev/video2 --set-ctrl=focus_automatic_continuous=0,focus_absolute=0
+```
+
+Setting focus by hand is not sticky: the value lives in the driver and
+can be restored when the device is reopened, which is why the script
+re-applies it per node rather than once per run.
+
 ## Device loop: host-side supervisor, agent-side observation
 
 The sandbox has no `/dev/ttyACM*`, so the device loop runs on the
@@ -302,14 +392,17 @@ files in the repo (bound read-write).
 ### On the host
 
 ```bash
-scripts/device-watch.sh              # watch build/, deploy on change
+scripts/device-watch.sh              # watch build/, flash on change
+scripts/device-watch.sh --gdbserver  # ... and run a gdbserver per deploy
 scripts/device-watch.sh --once       # deploy the current build, exit
 scripts/device-watch.sh --dry-run    # exercise the state machine only
 DEBOUNCE=8 scripts/device-watch.sh   # slower debounce (default 3s)
 ```
 
-Per change it: stops the previous gdbserver, flashes, waits `SETTLE`
-(default 3 s), starts a fresh gdbserver, and records the run. The
+Per change it: stops the previous gdbserver, flashes, and — only with
+`--gdbserver` — waits `SETTLE` (default 3 s), starts a fresh gdbserver,
+and records the run. Without `--gdbserver` the deployment ends in the
+`deployed` state after a successful flash. The
 debug attach is retried up to `SERVER_RETRIES` (default 3) times,
 escalating plain -> `--connect-under-reset` -> `+ --reset-halt`; the
 ESP32-C6's USB-Serial-JTAG unit reports `Timeout during DMI access` if

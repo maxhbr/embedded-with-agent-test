@@ -3,8 +3,8 @@
 #
 # Runs on the HOST (it needs /dev/ttyACM0). Watches the build artifact,
 # and on every change (debounced) it stops the old gdbserver, flashes
-# the new image, starts a fresh gdbserver, and records everything under
-# __logs/<index>-<hash>/. An agent inside the mysbx sandbox cannot touch
+# the new image, and (with --gdbserver) starts a fresh gdbserver. It
+# records everything under __logs/<index>-<hash>/. An agent inside the mysbx sandbox cannot touch
 # the host, but the repo is bound read-write — so it observes the whole
 # deployment by reading those files.
 #
@@ -22,7 +22,8 @@
 #            gdb-server-restarted failure
 #
 # Usage:
-#   scripts/device-watch.sh                 # watch forever
+#   scripts/device-watch.sh                 # watch forever, flash only
+#   scripts/device-watch.sh --gdbserver     # also launch a gdbserver per deploy
 #   scripts/device-watch.sh --once          # deploy the current build, then exit
 #   scripts/device-watch.sh --dry-run       # exercise the state machine only
 #   DEBOUNCE=5 scripts/device-watch.sh      # longer debounce
@@ -30,10 +31,38 @@
 # Env knobs: ARTIFACT, LOG_ROOT, DEBOUNCE, POLL, GDB_PORT, IDLE_WAIT,
 #            SERVER_WATCH=0 (do not restart a dying gdbserver),
 #            SETTLE (seconds between flash and debug attach, default 3),
-#            SERVER_RETRIES (attach attempts, default 3)
+#            SERVER_RETRIES (attach attempts, default 3),
+#            GDBSERVER=1 (same as --gdbserver)
 set -uo pipefail
 
-REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# print this script's own doc block: the wrapper prepends PATH setup, so
+# anchor on the shebang line and stop at the first non-comment line
+help() {
+	# keep only what follows the last shebang: the wrapper prepends its
+	# own PATH export in front of the script's text
+	awk '/^#!/ { buf = "" } { buf = buf $0 "\n" } END { printf "%s", buf }' "$0" |
+		sed '/^#!/d; s/^# \{0,1\}//' | sed '/^set /,$d'
+	exit 0
+}
+
+ONCE=0
+DRY_RUN=0
+GDBSERVER=${GDBSERVER:-0}
+for arg in "$@"; do
+	case "$arg" in
+		--gdbserver) GDBSERVER=1 ;;
+		--once)      ONCE=1 ;;
+		--dry-run)   DRY_RUN=1 ;;
+		-h|--help) help ;;
+		*) echo "device-watch: unknown argument: $arg" >&2; exit 2 ;;
+	esac
+done
+
+REPO_ROOT=${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)}
+if [[ ! -d "$REPO_ROOT/app" ]]; then
+	echo "device-watch: run this from the checkout (nix run .#device-watch), or set REPO_ROOT" >&2
+	exit 2
+fi
 cd "$REPO_ROOT" || exit 1
 
 ARTIFACT=${ARTIFACT:-build/zephyr/zephyr.bin}
@@ -47,17 +76,6 @@ SETTLE=${SETTLE:-3}              # seconds between flash and debug attach
 SERVER_RETRIES=${SERVER_RETRIES:-3}  # attach attempts before giving up
 FLASH_SCRIPT=${FLASH_SCRIPT:-scripts/flash.sh}
 SERVER_SCRIPT=${SERVER_SCRIPT:-scripts/gdb-server.sh}
-
-ONCE=0
-DRY_RUN=0
-for arg in "$@"; do
-	case "$arg" in
-		--once)    ONCE=1 ;;
-		--dry-run) DRY_RUN=1 ;;
-		-h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-		*) echo "device-watch: unknown argument: $arg" >&2; exit 2 ;;
-	esac
-done
 
 mkdir -p "$LOG_ROOT" || { echo "device-watch: cannot create $LOG_ROOT" >&2; exit 1; }
 
@@ -82,7 +100,8 @@ RUN_DIR=""
 LAST_HASH=""
 
 log() {
-	local msg="[$(date -Is)] $*"
+	local msg
+	msg="[$(date -Is)] $*"
 	printf '%s\n' "$msg"
 	if [[ -n "$RUN_DIR" && -d "$RUN_DIR" ]]; then
 		printf '%s\n' "$msg" >>"$RUN_DIR/watcher.log"
@@ -290,6 +309,7 @@ write_metadata() {
 		echo "host:         $(uname -n)"
 		echo "kernel:       $(uname -r)"
 		echo "gdb_port:     $GDB_PORT"
+		echo "gdbserver:    $GDBSERVER"
 		echo "dry_run:      $DRY_RUN"
 	} >"$RUN_DIR/metadata.txt"
 }
@@ -325,8 +345,10 @@ deploy() {
 	log "deploying build $hash -> $RUN_DIR"
 	wait_for_idle
 
-	set_state stopping-gdbserver
-	mark gdb-server-stopping
+	if (( GDBSERVER )); then
+		set_state stopping-gdbserver
+		mark gdb-server-stopping
+	fi
 	stop_gdb
 
 	if (( DRY_RUN )); then
@@ -354,6 +376,12 @@ deploy() {
 	fi
 	mark flash-success
 	log "flash ok"
+
+	if (( ! GDBSERVER )); then
+		set_state deployed
+		log "deploy complete for build $hash (gdbserver disabled)"
+		return 0
+	fi
 
 	# The board's USB-Serial-JTAG unit stays busy right after esptool's
 	# hard reset; attaching too early yields "Timeout during DMI access".
@@ -396,6 +424,7 @@ trap cleanup INT TERM
 
 printf '%s\n' "$$" >"$LOG_ROOT/watcher.pid"
 log "watching $ARTIFACT (debounce ${DEBOUNCE}s, poll ${POLL}s, port $GDB_PORT)"
+(( GDBSERVER )) || log "gdbserver disabled (pass --gdbserver to launch it)"
 [[ $DRY_RUN -eq 1 ]] && log "DRY RUN: no flashing, no gdbserver"
 
 while :; do
@@ -434,7 +463,7 @@ while :; do
 	fi
 
 	# gdbserver watchdog
-	if (( SERVER_WATCH && ! DRY_RUN )) && [[ "$(cat "$LOG_ROOT/state" 2>/dev/null)" == "gdb-server-ready" ]]; then
+	if (( GDBSERVER && SERVER_WATCH && ! DRY_RUN )) && [[ "$(cat "$LOG_ROOT/state" 2>/dev/null)" == "gdb-server-ready" ]]; then
 		if ! pid_alive "$(gdb_pid)"; then
 			log "gdbserver died; restarting"
 			mark gdb-server-restarted

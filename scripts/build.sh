@@ -11,7 +11,24 @@
 # requires a pristine build; the script does that automatically when it
 # detects a mode switch.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+
+# --help only prints the doc block, so it is answered before the repo
+# guard below (this script runs from a store path as a nix app)
+case "${1:-}" in
+	-h|--help)
+		awk '/^#!/ { buf = "" } { buf = buf $0 "\n" } END { printf "%s", buf }' "$0" |
+			sed '/^#!/d; s/^# \{0,1\}//' | sed '/^set /,$d'
+		exit 0
+		;;
+esac
+
+# as a nix app this runs from a store path: REPO_ROOT, else $PWD
+REPO_ROOT=${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)}
+if [[ ! -d "$REPO_ROOT/app" ]]; then
+	echo "build: run this from the checkout (nix run .#build), or set REPO_ROOT" >&2
+	exit 2
+fi
+cd "$REPO_ROOT" || exit 1
 
 MODE=normal
 PRISTINE=0
@@ -21,7 +38,6 @@ for arg in "$@"; do
 		--normal)     MODE=normal ;;
 		--no-display) MODE=no-display ;;
 		--pristine)   PRISTINE=1 ;;
-		-h|--help)  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 		*) echo "build: unknown argument: $arg" >&2; exit 2 ;;
 	esac
 done
