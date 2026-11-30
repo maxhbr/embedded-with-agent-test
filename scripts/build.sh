@@ -22,10 +22,24 @@ case "${1:-}" in
 		;;
 esac
 
-# as a nix app this runs from a store path: REPO_ROOT, else $PWD
-REPO_ROOT=${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)}
-if [[ ! -d "$REPO_ROOT/app" ]]; then
-	echo "build: run this from the checkout (nix run .#build), or set REPO_ROOT" >&2
+# Repo root. Run in place, the checkout is the parent of scripts/. Run as
+# a nix app, $0 lives in a store path that also exists -- so test each
+# candidate for the checkout's shape instead of trusting the first one
+# that is merely a directory. $PWD is the last candidate because `nix run`
+# deliberately keeps the caller's working directory.
+repo_root() {
+	local cand
+	for cand in "${REPO_ROOT:-}" "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)" "$PWD"; do
+		if [[ -n "$cand" && -d "$cand/app" && -d "$cand/scripts" ]]; then
+			printf '%s\n' "$cand"
+			return 0
+		fi
+	done
+	return 1
+}
+if ! REPO_ROOT=$(repo_root); then
+	echo "build: cannot find the checkout (looked at \$REPO_ROOT, $(dirname "${BASH_SOURCE[0]}")/.., \$PWD)" >&2
+	echo "  run this from the repository root (nix run .#device-watch), or set REPO_ROOT" >&2
 	exit 2
 fi
 cd "$REPO_ROOT" || exit 1

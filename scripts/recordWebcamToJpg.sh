@@ -64,11 +64,8 @@
 #      script lives in, or the exported one when built as a nix app)
 set -uo pipefail
 
-# The repo, not the script's own directory: as a nix app the script runs
-# from a store path, so fall back to $PWD (nix run keeps the caller's
-# working directory).
-#
-# --help only prints the doc block, so it is answered before that guard.
+# --help only prints the doc block, so it is answered before the guard
+# below (which exits when the checkout cannot be found).
 case "${1:-}" in
 	-h|--help)
 		awk '/^#!/ { buf = "" } { buf = buf $0 "\n" } END { printf "%s", buf }' "$0" |
@@ -77,14 +74,25 @@ case "${1:-}" in
 		;;
 esac
 
-REPO_ROOT=${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)}
-if [[ ! -d "$REPO_ROOT/app" ]]; then
-	if [[ -d "$PWD/app" ]]; then
-		REPO_ROOT=$PWD
-	else
-		echo "recordWebcamToJpg: run this from the checkout, or set REPO_ROOT" >&2
-		exit 2
-	fi
+# Repo root. Run in place, the checkout is the parent of scripts/. Run as
+# a nix app, $0 lives in a store path that also exists -- so test each
+# candidate for the checkout's shape instead of trusting the first one
+# that is merely a directory. $PWD is the last candidate because `nix run`
+# deliberately keeps the caller's working directory.
+repo_root() {
+	local cand
+	for cand in "${REPO_ROOT:-}" "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)" "$PWD"; do
+		if [[ -n "$cand" && -d "$cand/app" && -d "$cand/scripts" ]]; then
+			printf '%s\n' "$cand"
+			return 0
+		fi
+	done
+	return 1
+}
+if ! REPO_ROOT=$(repo_root); then
+	echo "recordWebcamToJpg: cannot find the checkout (looked at \$REPO_ROOT, $(dirname "${BASH_SOURCE[0]}")/.., \$PWD)" >&2
+	echo "  run this from the repository root (nix run .#recordWebcamToJpg), or set REPO_ROOT" >&2
+	exit 2
 fi
 cd "$REPO_ROOT" || exit 1
 
