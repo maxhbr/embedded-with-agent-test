@@ -292,6 +292,55 @@ watcher logs the flash, you can always tell which configuration is on
 the device: the debug build produces a different `zephyr.bin` hash and
 no console output.
 
+## CO2 display: colours from the relay on nuc
+
+The board polls the read-only CO2 relay on nuc every 30 s
+(`http://192.168.1.92:8466/co2?room=Arbeitszimmer`, JSON variant)
+from a dedicated thread and colours the display to hint at opening a
+window. The relay computes level/hint server-side so the firmware only
+needs `ppm` and `stale` (contract and rationale:
+`~/myconfig/myconfig/TODO_implement_grafana_relay.md`).
+
+**Presentation decision** (the open "full background vs. bar" choice
+from the TODO): a **full-width 28 px colour bar across the top**, not
+a full-colour background. White status text stays on black and stays
+readable at every level, while the bar is still visible from across
+the room. Under the bar: the ppm figure, the level name, and a hint
+line (`LUEFTEN` / `FENSTER AUF` — the firmware's own ASCII strings,
+since the 5x7 font cannot render the relay's umlauts).
+
+Thresholds (same table as the relay):
+
+| ppm | level | colour | hint |
+|---|---|---|---|
+| < 800 | good | green | |
+| 800–999 | fair | yellow-green | |
+| 1000–1399 | poor | amber | `LUEFTEN` |
+| >= 1400 | bad | red | `FENSTER AUF` |
+
+**The display never silently lies** (task requirement): a failed
+fetch or a relay-flagged stale value keeps the last colour but cuts a
+black notch into the middle of the bar and shows `STALE` in grey
+where the hint would be. Before the first successful fetch the bar is
+grey and the figure reads `--`. So:
+
+| what you see | meaning |
+|---|---|
+| solid bar + hint | fresh data, act on the hint |
+| solid bar, no hint | fresh data, no action needed |
+| bar with black notch + `STALE` | last known value, older than the last poll |
+| grey bar + `--` | no value ever received |
+
+The WiFi status block moved down accordingly (SSID y=106, bars y=156,
+channel y=212) and keeps its blinking refresh marker.
+
+Gotcha for the fetch code (`app/src/co2.c`): after a response that
+fits in one buffer, `http_client_req()` sets `req.data_len` to the
+*unprocessed leftover* (0), not the received length — terminating the
+buffer at `req.data_len` clobbers the response's first byte. Use
+`internal.response.body_frag_start` / `body_frag_len` instead; the
+code comments explain this in place.
+
 ## WiFi and the signal readout
 
 The board joins the network from `.env` and shows the link quality on

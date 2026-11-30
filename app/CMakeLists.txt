@@ -32,4 +32,4 @@ add_compile_definitions(BUILD_COMMIT="${GIT_COMMIT_HASH}")
 # the header is committed only as a documentation stub and is rewritten
 # on every build.
 
-target_sources(app PRIVATE src/main.c src/wifi.c)
+target_sources(app PRIVATE src/main.c src/wifi.c src/co2.c)
