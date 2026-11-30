@@ -39,8 +39,16 @@ static void display_demo(void)
 	if (gpio_is_ready_dt(&bl)) {
 		err = gpio_pin_configure_dt(&bl, GPIO_OUTPUT_ACTIVE);
 		if (err) {
-			LOG_WRN("backlight: %d", err);
+			LOG_WRN("backlight configure: %d", err);
 		}
+		/* configuring the pin does not drive it: without this the
+		 * panel stays dark even when every frame reaches it */
+		err = gpio_pin_set_dt(&bl, 1);
+		if (err) {
+			LOG_WRN("backlight on: %d", err);
+		}
+	} else {
+		LOG_WRN("backlight gpio not ready");
 	}
 
 	err = cfb_framebuffer_init(disp);
@@ -52,6 +60,15 @@ static void display_demo(void)
 		return;
 	}
 
+	/* Frame 1: whole panel white. A uniform bright field separates
+	 * "no backlight / no pixel data" from "text is too small to see"
+	 * when judged from a webcam snapshot. */
+	cfb_framebuffer_clear(disp, true);
+	err = cfb_framebuffer_finalize(disp);
+	LOG_INF("cfb white frame: %d", err);
+	k_msleep(2000);
+
+	/* Frame 2: text on black, the normal content. */
 	cfb_framebuffer_clear(disp, false);
 	cfb_print(disp, "hello from", 40, 60);
 	cfb_print(disp, "mysbx sandbox", 20, 90);
