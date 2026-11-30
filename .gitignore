@@ -11,3 +11,9 @@ builds/
 /zephyr/
 __logs/
 __webcam/
+
+# local secrets (WiFi credentials); see .env.template
+.env
+
+# generated from .env by scripts/build.sh (holds real credentials)
+app/src/wifi_credentials.h

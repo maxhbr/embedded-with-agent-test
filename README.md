@@ -292,6 +292,33 @@ watcher logs the flash, you can always tell which configuration is on
 the device: the debug build produces a different `zephyr.bin` hash and
 no console output.
 
+## WiFi credentials
+
+`cp .env.template .env` and fill it in. `.env` is git-ignored, and so is
+the header generated from it, so credentials never enter the repository
+or the commit history.
+
+```bash
+cp .env.template .env
+$EDITOR .env                # WIFI_SSID, WIFI_PSK, WIFI_SECURITY, ...
+scripts/build.sh            # ==> wifi: SSID configured (esp32c6, wpa2)
+```
+
+`scripts/build.sh` parses `.env` itself instead of sourcing it — sourcing
+would execute whatever the file contains and mangle a PSK with spaces or
+quotes — and writes `app/src/wifi_credentials.h` (mode 0600). That file
+is generated, untracked and rewritten every build; `main.c` finds it with
+`__has_include` and falls back to empty credentials, so a fresh checkout
+builds and simply does not join a network.
+
+The values are baked into the image, which is fine for a dev board and
+matches how ESP-IDF does it. They are compiled from a header rather than
+passed as `-D` flags on purpose: a single `-DAPP_WIFI_SSID="My Net"` with
+a space in it makes CMake print `dropping a preprocessor definition` and
+silently discard the value.
+
+Only the SSID is ever logged; the PSK must not reach the console.
+
 ## Display status: working
 
 The 1.3" 240x240 ST7789V (DIYmore/Waveshare ESP32-C6-LCD-1.3) renders
