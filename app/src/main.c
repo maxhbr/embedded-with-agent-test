@@ -4,6 +4,7 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/drivers/display.h>
 #include <zephyr/drivers/gpio.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "wifi.h"
@@ -291,33 +292,73 @@ static void itoa_dec(int v, char *buf, size_t n)
 	buf[j] = '\0';
 }
 
+/* Signed tenths-of-a-degree to string: 224 -> "22.4", -16 -> "-1.6".
+ * Used by the temperature readouts, which arrive from the relay as
+ * tenths (see co2.h). */
+static void temp_to_str(int tenths, char *buf, size_t n)
+{
+	char tmp[12];
+	int i = 0;
+	bool neg = tenths < 0;
+	int whole;
+
+	if (neg) {
+		tenths = -tenths;
+	}
+	whole = tenths / 10;
+
+	do {
+		tmp[i++] = '0' + (whole % 10);
+		whole /= 10;
+	} while (whole && i < (int)sizeof(tmp));
+
+	int j = 0;
+	if (neg && j < (int)n - 1) {
+		buf[j++] = '-';
+	}
+	while (i > 0 && j < (int)n - 1) {
+		buf[j++] = tmp[--i];
+	}
+	if (j < (int)n - 1) {
+		buf[j++] = '.';
+	}
+	if (j < (int)n - 1) {
+		buf[j++] = '0' + (tenths % 10);
+	}
+	buf[j] = '\0';
+}
+
 /* --- CO2 presentation --------------------------------------------------
  *
- * Colour decision (recorded as the sensible default from the open
- * choice in TODO_implement_grafana_relay.md): a full-width colour
- * BAR across the top of the panel, not a full-colour background.
- * A background would put white text on saturated green and be
- * unreadable on amber; the bar keeps the black status text exactly
- * as readable as before while still being visible from across the
- * room. Thresholds match the relay-side table (and its colours):
+ * Presentation (second iteration of the open choice in
+ * TODO_implement_grafana_relay.md: colour bar -> full background,
+ * at the user's request): the WHOLE PANEL takes the level colour as
+ * a background wash. The washes are lighter than the old bar colours
+ * because they are a background, not a signal light: black text on
+ * green / yellow-green / amber; white text only on the dark bad-red.
+ * Thresholds match the relay-side table:
  *
- *   <  800          good        green
- *   800..999        fair        yellow-green
- *   1000..1399      poor        amber    + "LUEFTEN"
- *   >= 1400         bad         red      + "FENSTER AUF"
+ *   <  800          good        green wash
+ *   800..999        fair        yellow-green wash
+ *   1000..1399      poor        amber wash    + "LUEFTEN"
+ *   >= 1400         bad         red wash      + "FENSTER AUF"
  *
  * Failure handling: a failed fetch or a relay-flagged stale value
- * keeps the last colour but cuts a black notch out of the bar and
- * replaces the hint line with "STALE" (grey) / shows nothing at all
- * before the first successful fetch. The display never silently
+ * keeps the last ppm figure but greys the whole background out and
+ * replaces the hint with "STALE"; before the first successful fetch
+ * the background stays neutral dark. The display never silently
  * presents stale data as fresh.
  */
-#define CO2_BAR_H 28
+
+/* Ink colours the level table needs; defined before it. */
+#define white_ink RGB565(0xFF, 0xFF, 0xFF)
+#define black_ink RGB565(0x00, 0x00, 0x00)
 
 struct co2_level {
 	int ppm;
 	const char *name;
-	uint16_t color;
+	uint16_t bg;     /* full-panel background wash */
+	uint16_t fg;     /* text ink that stays readable on bg */
 	const char *hint;
 };
 
@@ -325,10 +366,10 @@ struct co2_level {
  * the level. Hints live here, not from the relay, because the panel's
  * font is 7-bit ASCII and cannot render the relay's umlauts. */
 static const struct co2_level co2_levels[] = {
-	{ 800,  "good",  RGB565(0x00, 0xC0, 0x00), "" },
-	{ 1000, "fair",  RGB565(0x9C, 0xE0, 0x00), "" },
-	{ 1400, "poor",  RGB565(0xFF, 0xB0, 0x00), "LUEFTEN" },
-	{ 20000, "bad", RGB565(0xE0, 0x20, 0x20), "FENSTER AUF" },
+	{ 800,   "good", RGB565(0x60, 0xE0, 0x70), black_ink, "" },
+	{ 1000,  "fair", RGB565(0xC8, 0xF0, 0x50), black_ink, "" },
+	{ 1400,  "poor", RGB565(0xF8, 0xC8, 0x40), black_ink, "LUEFTEN" },
+	{ 20000, "bad",  RGB565(0xD0, 0x30, 0x30), white_ink, "FENSTER AUF" },
 };
 
 static const struct co2_level *co2_level_for(int ppm)
@@ -341,67 +382,95 @@ static const struct co2_level *co2_level_for(int ppm)
 	return &co2_levels[ARRAY_SIZE(co2_levels) - 1];
 }
 
-/* Draw the air-quality presentation: the colour bar at the very top,
- * the ppm figure large underneath, and a hint line when the level
- * asks for action. Notch the bar and grey the hint when the data is
- * stale, so a stale panel is visibly different from a fresh one. */
-static int draw_co2_block(const struct device *disp, const struct app_co2_status *co2)
+/* Draw the air-quality presentation: the whole panel filled with the
+ * level colour as a background wash, the ppm figure and hint on it.
+ * Returns the background colour actually painted (stale greys it
+ * out) so the caller can draw the footer on the same wash.
+ *
+ * Stale (failed fetch or relay-flagged): keep the last ppm figure,
+ * paint the background a flat grey, show "STALE" where the hint
+ * would be. No value yet: neutral dark background, "--".
+ * Either way the panel is visibly not presenting fresh data.
+ */
+static uint16_t draw_co2_screen(const struct device *disp,
+				const struct app_co2_status *co2)
 {
-	const uint16_t white = RGB565(0xFF, 0xFF, 0xFF);
 	const uint16_t grey = RGB565(0x50, 0x50, 0x50);
 	const uint16_t black = RGB565(0, 0, 0);
 	const struct co2_level *lvl;
+	char ppm_and_level[24];
 	char ppm_str[12];
+	uint16_t bg, fg;
 	int err = 0;
 
-	/* Layout inside the CO2 block (240 px wide, must fit at
-	 * FONT_SCALE 3 = 18 px per glyph):
-	 *   y  28  colour bar (bottom edge of it)
-	 *   y  44  ppm figure + "ppm" + level name, one line
-	 *   y  70  hint line (LUEFTEN / FENSTER AUF) or STALE
-	 *   y  96  <free — the WiFi block clears from here down in
-	 *           display_demo(), so this line must stay above it> */
-	char ppm_and_level[24];
-
-	/* clear the whole CO2 region first: values can change width
-	 * ("--" vs "425" vs "1000") and stale markers come and go */
-	err |= fill_rect(disp, 0, 0, PANEL_W, 94, black);
-
 	if (!co2->have_value) {
-		err |= fill_rect(disp, 0, 0, PANEL_W, CO2_BAR_H, grey);
+		/* neutral dark: no data ever, nothing to wash */
+		err |= fill_rect(disp, 0, 0, PANEL_W, PANEL_H, black);
 		err |= draw_text(disp, "--", 16, 44, grey, black);
-		return err;
+		if (err) {
+			LOG_ERR("co2 screen: %d", err);
+		}
+		return black;
 	}
 
 	lvl = co2_level_for(co2->ppm);
+	bg = co2->stale ? grey : lvl->bg;
+	/* keep the level's ink contrast even on the stale grey (which
+	 * is darker than every wash): black reads fine on 0x50 grey */
+	fg = (lvl->fg == black_ink) ? black_ink : lvl->fg;
 
-	/* the colour bar: last-known colour, with a black notch cut in
-	 * the middle when the data is stale */
-	err |= fill_rect(disp, 0, 0, PANEL_W, CO2_BAR_H, lvl->color);
-	if (co2->stale) {
-		err |= fill_rect(disp, PANEL_W / 2 - 12, 0, 24, CO2_BAR_H, black);
-	}
+	/* full-panel wash: this also clears everything from the last
+	 * frame, ppm digits and hint included */
+	err |= fill_rect(disp, 0, 0, PANEL_W, PANEL_H, bg);
 
-	/* ppm + "ppm" + level on ONE line: "1064 ppm poor" is
-	 * 14 glyphs * 18 px = 252 px — too wide. The level name is
-	 * what the bar colour already says, so drop it and keep only
-	 * ppm + unit; the hint line below carries the action text. */
 	itoa_dec(co2->ppm, ppm_str, sizeof(ppm_str));
 	strcpy(ppm_and_level, ppm_str);
 	strcat(ppm_and_level, " ppm");
-	err |= draw_text(disp, ppm_and_level, 16, 44, white, black);
+	err |= draw_text(disp, ppm_and_level, 16, 44, fg, bg);
 
-	/* hint line: the action text when fresh, "STALE" when the
-	 * data is old, nothing when neither applies. The hint is the
-	 * largest text of the block and uses the level colour; it is
-	 * drawn at y 70..91, clear of the WiFi block below y 94. */
+	/* hint line: the action text when fresh, "STALE" when the data
+	 * is old, nothing when neither applies */
 	if (co2->stale) {
-		err |= draw_text(disp, "STALE", 16, 70, grey, black);
+		err |= draw_text(disp, "STALE", 16, 70, black, bg);
 	} else if (lvl->hint[0] != '\0') {
-		err |= draw_text(disp, lvl->hint, 16, 70, lvl->color, black);
+		err |= draw_text(disp, lvl->hint, 16, 70, black, bg);
 	}
 
-	return err;
+	/* Temperature readouts in the middle band (the panel is about
+	 * air quality; the temps tell you whether opening the window
+	 * will freeze or cook you):
+	 *   "in  22.4"  -- AirCO2NTROL probe in this room
+	 *   "out  1.6"  -- outdoor weather (Augsburg)
+	 * A stale value shows "--.-" so it cannot be mistaken for a
+	 * reading; a missing value shows "--". */
+	{
+		char tbuf[12];
+
+		if (co2->indoor_c != INT32_MIN && !co2->indoor_stale) {
+			temp_to_str(co2->indoor_c, tbuf, sizeof(tbuf));
+		} else if (co2->indoor_c != INT32_MIN) {
+			strcpy(tbuf, "--.-");
+		} else {
+			strcpy(tbuf, "--");
+		}
+		err |= draw_text(disp, "in", 16, 120, fg, bg);
+		err |= draw_text(disp, tbuf, 16 + 3 * GLYPH_ADV, 120, fg, bg);
+
+		if (co2->outdoor_c != INT32_MIN && !co2->outdoor_stale) {
+			temp_to_str(co2->outdoor_c, tbuf, sizeof(tbuf));
+		} else if (co2->outdoor_c != INT32_MIN) {
+			strcpy(tbuf, "--.-");
+		} else {
+			strcpy(tbuf, "--");
+		}
+		err |= draw_text(disp, "out", 16, 150, fg, bg);
+		err |= draw_text(disp, tbuf, 16 + 4 * GLYPH_ADV, 150, fg, bg);
+	}
+
+	if (err) {
+		LOG_ERR("co2 screen: %d", err);
+	}
+	return bg;
 }
 
 /* --- signal strength presentation ------------------------------------- */
@@ -520,62 +589,65 @@ static void display_demo(void)
 		LOG_ERR("clear: %d", err);
 	}
 
+	uint16_t bg = RGB565(0, 0, 0);
+
 	for (int shown = 0;; shown++) {
 		wifi_refresh_rssi();
 		wifi_get_status(&st);
 		co2_get_status(&co2);
 
-		/* Layout, top to bottom, in plain visual coordinates:
-		 *   y   0  CO2 colour bar (28 px, full width, notched when stale)
-		 *   y  36  CO2 ppm figure + level + hint / stale marker
-		 *   y 112  SSID
-		 *   y 162  signal bars + dBm
-		 *   y 212  channel
-		 *   y 232  blink marker (bottom-right corner, proves refresh)
+		/* Concept: the level colour is the WHOLE-PANEL background
+		 * wash; the CO2 text sits on it, and the footer row
+		 * inherits the same wash so the panel reads as one
+		 * surface. Layout in plain visual coordinates:
+		 *   y  44  CO2 ppm figure
+		 *   y  70  hint (LUEFTEN / FENSTER AUF) or STALE
+		 *   y 200  footer: signal bars + dBm left, blink marker
+		 *          bottom-right (proves refresh)
+		 * SSID and channel are not shown: the panel is about air
+		 * quality; the link is summarised by the footer bars.
 		 */
-		err = draw_co2_block(disp, &co2);
+		bg = draw_co2_screen(disp, &co2);
 
-		err |= fill_rect(disp, 0, 96, PANEL_W, 40, black);
-		if (st.state == APP_WIFI_NO_CREDENTIALS) {
-			err |= draw_text(disp, "no wifi cfg", 16, 106, grey, black);
-		} else if (st.ssid[0] != '\0') {
-			err |= draw_text(disp, st.ssid, 16, 106, white, black);
-		} else {
-			err |= draw_text(disp, "joining...", 16, 106, grey, black);
-		}
+		/* Footer ink: keep it readable on the wash. Black on the
+		 * light washes; white on the dark ones (bad-red, stale
+		 * grey, no-data black). */
+		const uint16_t foot_fg = (bg == black || bg == grey ||
+					  bg == RGB565(0xD0, 0x30, 0x30))
+						 ? white : black;
+		const uint16_t foot_off = (bg == black || bg == grey ||
+					   bg == RGB565(0xD0, 0x30, 0x30))
+						  ? grey : RGB565(0x90, 0x90, 0x90);
 
 		/* Signal bars plus the number: a bar count alone cannot
 		 * distinguish -51 from -45 dBm, which is exactly the
 		 * difference that matters when judging link health. */
 		if (st.connected) {
-			err |= draw_signal_bars(disp, 16, 156, rssi_bars(st.rssi),
-						white, grey);
+			err |= draw_signal_bars(disp, 16, PANEL_H - 40,
+						rssi_bars(st.rssi), foot_fg,
+						foot_off);
 			itoa_dec(st.rssi, dbm, sizeof(dbm));
-			err |= draw_text(disp, dbm, 72, 160, white, black);
+			err |= draw_text(disp, dbm, 72, PANEL_H - 34,
+					 foot_fg, bg);
 			err |= draw_text(disp, "dBm",
 					 72 + (int)strlen(dbm) * GLYPH_ADV,
-					 160, white, black);
+					 PANEL_H - 34, foot_fg, bg);
+		} else if (st.state == APP_WIFI_NO_CREDENTIALS) {
+			err |= draw_text(disp, "no wifi cfg", 16, PANEL_H - 34,
+					 foot_fg, bg);
 		} else {
-			err |= draw_signal_bars(disp, 16, 156, 0, white, grey);
-			err |= draw_text(disp, "--", 72, 160, grey, black);
-			err |= draw_text(disp, "dBm", 72 + 2 * GLYPH_ADV, 160,
-					 grey, black);
-		}
-
-		if (st.connected) {
-			char ch[8];
-
-			ch[0] = 'c';
-			ch[1] = 'h';
-			itoa_dec((int)st.channel, &ch[2], sizeof(ch) - 2);
-			err |= fill_rect(disp, 16, 208, 200, 28, black);
-			err |= draw_text(disp, ch, 16, 212, white, black);
+			err |= draw_signal_bars(disp, 16, PANEL_H - 40, 0,
+						foot_fg, foot_off);
+			err |= draw_text(disp, "--", 72, PANEL_H - 34,
+					 foot_fg, bg);
+			err |= draw_text(disp, "dBm", 72 + 2 * GLYPH_ADV,
+					 PANEL_H - 34, foot_fg, bg);
 		}
 
 		/* bottom-right marker, alternating so a still image proves
 		 * the frame is being redrawn rather than stuck */
 		err |= fill_rect(disp, PANEL_W - 40, PANEL_H - 40, 24, 24,
-				 (shown & 1) ? white : black);
+				 (shown & 1) ? foot_fg : bg);
 
 		if (err) {
 			LOG_ERR("status frame: %d", err);

@@ -8,6 +8,7 @@
 #include <zephyr/net/http/client.h>
 #include <errno.h>
 #include <string.h>
+#include <stdlib.h>
 
 #include "co2.h"
 
@@ -31,20 +32,29 @@ LOG_MODULE_DECLARE(main, CONFIG_LOG_DEFAULT_LEVEL);
 
 #define CO2_SERVER "192.168.1.92"
 #define CO2_PORT   8466
-#define CO2_URL    "/co2?room=Arbeitszimmer"
+/* /air serves CO2 plus indoor and outdoor temperature in one JSON
+ * body, so one request covers the whole display. */
+#define CO2_URL    "/air?room=Arbeitszimmer"
 
 /* The JSON body is ~136 bytes; headers need a few hundred more. */
 #define CO2_RECV_BUF_LEN 512
 
-/* Fetch immediately once WiFi is up, then at a slow cadence: the relay
- * refreshes its cache every 20 s, so 30 s is finer-grained than the
- * data and still gentle on the air. */
-#define CO2_POLL_SLEEP K_SECONDS(30)
+/* Fetch immediately once WiFi is up, then every 5 s: faster than the
+ * relay's own 20 s cache refresh, but the display should feel live
+ * when the window gets opened, and a 5 s HTTP round-trip is still
+ * negligible traffic on the LAN. */
+#define CO2_POLL_SLEEP K_SECONDS(5)
+
+#define NO_VALUE INT32_MIN
 
 static struct app_co2_status status = {
 	.have_value = false,
 	.ppm = 0,
 	.stale = true,
+	.indoor_c = NO_VALUE,
+	.indoor_stale = true,
+	.outdoor_c = NO_VALUE,
+	.outdoor_stale = true,
 };
 
 K_MUTEX_DEFINE(co2_status_lock);
@@ -56,20 +66,30 @@ void co2_get_status(struct app_co2_status *out)
 	k_mutex_unlock(&co2_status_lock);
 }
 
-/* Update the copy shown to the user. Only `ppm`/`have_value` change on
- * a good fetch; `stale` reflects the outcome of the latest attempt.
+/* Update the copy shown to the user. On a good fetch the parsed
+ * fields are stored; on failure (`ppm < 0`) the previous values are
+ * kept and everything is marked stale, so the display keeps its
+ * colour and shows STALE rather than pretending it has nothing.
  *
- * On failure we deliberately keep the last ppm: the display keeps its
- * colour and marks it stale, rather than pretending it has nothing.
+ * Temperature fields are INT32_MIN ("not shown") until first seen and
+ * keep their last value on later fetch failures.
  */
-static void store_result(int ppm, bool stale)
+static void store_result(const struct app_co2_status *in)
 {
 	k_mutex_lock(&co2_status_lock, K_FOREVER);
-	if (ppm >= 0) {
-		status.ppm = ppm;
+	if (in->ppm >= 0) {
+		status.ppm = in->ppm;
 		status.have_value = true;
 	}
-	status.stale = stale;
+	status.stale = in->stale;
+	if (in->indoor_c != NO_VALUE) {
+		status.indoor_c = in->indoor_c;
+	}
+	status.indoor_stale = in->indoor_stale;
+	if (in->outdoor_c != NO_VALUE) {
+		status.outdoor_c = in->outdoor_c;
+	}
+	status.outdoor_stale = in->outdoor_stale;
 	k_mutex_unlock(&co2_status_lock);
 }
 
@@ -78,37 +98,92 @@ static void store_result(int ppm, bool stale)
  * fixed and this keeps the firmware tiny and inspectable. Returns
  * 0 and fills *ppm on success, -1 if the fields are missing/mangled.
  * The caller guarantees the buffer is NUL-terminated. */
-static int parse_co2_json(const char *body, int *ppm, bool *stale)
+/* Find "key": and return a pointer just past the colon (blanks
+ * skipped); NULL when the key is absent. The relay writes JSON with
+ * spaces after colons, and this scan must not be confused by keys
+ * that end with the searched name ("stale" must not match
+ * "indoor_stale"), so the leading quote is part of the needle. */
+static const char *json_find(const char *body, const char *key)
 {
-	static const char ppm_key[] = "\"ppm\":";
-	static const char stale_key[] = "\"stale\":";
-	char *p;
-	long v;
-	char *end;
+	const char *p = strstr(body, key);
 
-	p = strstr(body, ppm_key);
 	if (p == NULL) {
-		return -1;
+		return NULL;
 	}
-	v = strtol(p + sizeof(ppm_key) - 1, &end, 10);
-	if (end == p + sizeof(ppm_key) - 1 || v < 0 || v > 100000) {
-		return -1;
-	}
-	*ppm = (int)v;
-
-	p = strstr(body, stale_key);
-	if (p == NULL) {
-		return -1;
-	}
-	/* the relay writes JSON with a space after the colon
-	 * ("\"stale\": true"), so skip blanks before the value */
-	p += sizeof(stale_key) - 1;
+	p += strlen(key);
 	while (*p == ' ' || *p == '\t') {
 		p++;
 	}
-	*stale = (strncmp(p, "true", 4) == 0);
+	return p;
+}
 
-	return 0;
+static int parse_co2_json(const char *body, struct app_co2_status *out)
+{
+	static const char ppm_key[] = "\"ppm\":";
+	static const char stale_key[] = "\"stale\":";
+	static const char indoor_key[] = "\"indoor_c\":";
+	static const char indoor_stale_key[] = "\"indoor_stale\":";
+	static const char outdoor_key[] = "\"outdoor_c\":";
+	static const char outdoor_stale_key[] = "\"outdoor_stale\":";
+	const char *p;
+	char *end;
+	long v;
+	bool ppm_seen = false, stale_seen = false;
+
+	/* initialise the "parsed" fields; store_result keeps the old
+	 * values wherever these stay NO_VALUE */
+	out->ppm = NO_VALUE;
+	out->indoor_c = NO_VALUE;
+	out->outdoor_c = NO_VALUE;
+	out->stale = true;
+	out->indoor_stale = true;
+	out->outdoor_stale = true;
+
+	p = json_find(body, ppm_key);
+	if (p != NULL) {
+		v = strtol(p, &end, 10);
+		if (end != p && v >= 0 && v <= 100000) {
+			out->ppm = (int)v;
+			ppm_seen = true;
+		}
+	}
+
+	p = json_find(body, stale_key);
+	if (p != NULL) {
+		stale_seen = true;
+		out->stale = (strncmp(p, "true", 4) == 0);
+	}
+
+	p = json_find(body, indoor_key);
+	if (p != NULL && *p != 'n') { /* "null" -> no value */
+		/* tenths: 22.4 -> 224 (strtol stops at the '.') */
+		v = strtol(p, &end, 10) * 10;
+		if (end != p && *end == '.' && end[1] >= '0' && end[1] <= '9') {
+			v += end[1] - '0';
+		}
+		out->indoor_c = (int)v;
+	}
+
+	p = json_find(body, indoor_stale_key);
+	if (p != NULL) {
+		out->indoor_stale = (strncmp(p, "true", 4) == 0);
+	}
+
+	p = json_find(body, outdoor_key);
+	if (p != NULL && *p != 'n') {
+		v = strtol(p, &end, 10) * 10;
+		if (end != p && *end == '.' && end[1] >= '0' && end[1] <= '9') {
+			v += end[1] - '0';
+		}
+		out->outdoor_c = (int)v;
+	}
+
+	p = json_find(body, outdoor_stale_key);
+	if (p != NULL) {
+		out->outdoor_stale = (strncmp(p, "true", 4) == 0);
+	}
+
+	return (ppm_seen && stale_seen) ? 0 : -1;
 }
 
 /* No-op response callback: required by http_client_req() (it rejects
@@ -127,7 +202,7 @@ static int response_cb(struct http_response *rsp,
 /* One HTTP GET against the relay. Returns 0 on success with the
  * parsed values in `ppm` and `relay_stale`; -1 on socket/HTTP/parse
  * trouble. */
-static int fetch_once(int *ppm, bool *relay_stale)
+static int fetch_once(struct app_co2_status *out)
 {
 	static uint8_t recv_buf[CO2_RECV_BUF_LEN];
 	struct sockaddr_in addr = { 0 };
@@ -203,7 +278,7 @@ static int fetch_once(int *ppm, bool *relay_stale)
 		}
 		body[body_len] = '\0';
 
-		if (parse_co2_json((char *)body, ppm, relay_stale) == 0) {
+		if (parse_co2_json((char *)body, out) == 0) {
 			ret = 0;
 		} else {
 			LOG_WRN("unparseable body: %s", (char *)body);
@@ -241,24 +316,33 @@ static void co2_thread(void *a, void *b, void *c)
 	int last_ppm = -1;
 
 	wait_for_network();
-	LOG_INF("co2: polling %s:%u%s every 30s", CO2_SERVER, CO2_PORT,
+	LOG_INF("co2: polling %s:%u%s every 5s", CO2_SERVER, CO2_PORT,
 		CO2_URL);
 
 	for (;;) {
-		int ppm = -1;
-		bool relay_stale = false;
+		struct app_co2_status parsed = {
+			.ppm = NO_VALUE,
+			.stale = true,
+			.indoor_c = NO_VALUE,
+			.indoor_stale = true,
+			.outdoor_c = NO_VALUE,
+			.outdoor_stale = true,
+		};
 
-		if (fetch_once(&ppm, &relay_stale) == 0) {
-			store_result(ppm, relay_stale);
-			if (ppm != last_ppm) {
-				LOG_INF("co2: %d ppm%s", ppm,
-					relay_stale ? " (stale)" : "");
-				last_ppm = ppm;
+		if (fetch_once(&parsed) == 0) {
+			parsed.stale = parsed.stale || parsed.indoor_stale ||
+				       parsed.outdoor_stale;
+			store_result(&parsed);
+			if (parsed.ppm != last_ppm) {
+				LOG_INF("co2: %d ppm%s", parsed.ppm,
+					parsed.stale ? " (stale)" : "");
+				last_ppm = parsed.ppm;
 			}
 		} else {
 			/* keep last colour; mark stale so the panel shows
 			 * the fetch is not fresh */
-			store_result(-1, true);
+			parsed.ppm = NO_VALUE;
+			store_result(&parsed);
 		}
 
 		k_sleep(CO2_POLL_SLEEP);
